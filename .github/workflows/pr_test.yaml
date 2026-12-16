@@ -345,24 +345,42 @@ jobs:
             if { is_pending "$BASIC"; is_pending "$E2E"; is_pending "$A5"; is_pending "$MM"; } | grep -qx true; then
               emit "guard=busy"
             else
-              REQUIRED="$BASIC"
+              # Guard state per suite, without multiline strings: failure
+              # beats missing, and a missing suite means new work (e.g.
+              # ready-precise just added), never already_passed.
+              REQUIRED_FAILED=false
+              REQUIRED_MISSING=false
+              if printf '%s' "$BASIC" | grep -qxE "failure|error"; then
+                REQUIRED_FAILED=true
+              fi
               if [ "$HAS_MAIN2MAIN" = "true" ]; then
-                REQUIRED="$REQUIRED
-              $MM"
+                SUITE="$MM"
               elif [ "$HAS_READY_PRECISE" = "true" ]; then
-                REQUIRED="$REQUIRED
-              $E2E"
+                SUITE="$E2E"
+              else
+                SUITE=""
+              fi
+              if printf '%s' "$SUITE" | grep -qxE "failure|error"; then
+                REQUIRED_FAILED=true
+              fi
+              # An unlabeled PR owes nothing beyond ci-basic: SUITE is
+              # empty by construction there, not "missing".
+              if [ "$HAS_MAIN2MAIN" = "true" ] || [ "$HAS_READY_PRECISE" = "true" ]; then
+                if [ -z "$SUITE" ]; then
+                  REQUIRED_MISSING=true
+                fi
               fi
               if [ "$HAS_READY_A5" = "true" ]; then
-                REQUIRED="$REQUIRED
-              $A5"
+                if printf '%s' "$A5" | grep -qxE "failure|error"; then
+                  REQUIRED_FAILED=true
+                fi
+                if [ -z "$A5" ]; then
+                  REQUIRED_MISSING=true
+                fi
               fi
-              if printf '%s' "$REQUIRED" | grep -qxE "failure|error"; then
+              if [ "$REQUIRED_FAILED" = "true" ]; then
                 emit "guard=already_failed"
-              elif printf '%s' "$REQUIRED" | grep -qx ""; then
-                # Some label-required suite has not run yet: the request is
-                # new work (e.g. ready-precise just added), never
-                # already_passed.
+              elif [ "$REQUIRED_MISSING" = "true" ]; then
                 emit "guard=idle"
               else
                 emit "guard=already_passed"

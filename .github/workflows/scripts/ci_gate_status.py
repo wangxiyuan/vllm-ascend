@@ -16,55 +16,45 @@
 
 """Unified ci-gate evaluator over the GitHub Commit Status API.
 
-This script is the single writer of the required ``ci-gate`` commit status
-(replacing the ``ci-gate`` check-run that pr_test.yaml's gate job used to
-produce). It aggregates live state on the PR head SHA:
+The single writer of the required ``ci-gate`` commit status, replacing
+the check-run the old pr_test.yaml gate produced. Aggregates live state
+on the PR head SHA:
 
-- the four suite statuses written by the PR CI workflow (one file,
-  four modes): ``ci-basic`` (the basic tier), ``ci-e2e`` (precise),
+- the four suite statuses written by the PR CI workflow (one file, four
+  modes): ``ci-basic`` (the basic tier), ``ci-e2e`` (precise),
   ``ci-e2e-a5`` and ``ci-e2e-main2main``;
-- per-suite failure reasons from each run's ``ci-gate-result-*``
-  artifact (the same JSON contract the old comment bot consumed; the
-  artifact's ``status_context`` field maps it to its suite);
-- the CODEOWNERS approval and coverage-health verdicts (codeowner_gate.py,
-  run from the base-branch checkout the caller prepared);
-- the revert CI waiver eligibility (revert_waiver.py building blocks,
-  verified live against the API - the /ci skip handler is UX only);
-- the ``nightly-failure`` label (read live, like the old in-run gate).
+- per-suite failure reasons from each run's ``ci-gate-result-*`` artifact
+  (the artifact's ``status_context`` field maps it to its suite);
+- the CODEOWNERS verdicts (codeowner_gate.py from the base-branch
+  checkout the caller prepared);
+- the revert CI waiver (revert_waiver.py building blocks, verified live -
+  the /ci skip handler is UX only);
+- the ``nightly-failure`` label (read live, fails open like the old gate).
 
-Verdict rules, pinned by ``tests/test_ci_gate_status.py``:
+Verdict rules, pinned by ``tests/test_ci_gate_status.py``: the nightly
+label blocks everything including a verified waiver; a verified waiver
+passes immediately (skipping CODEOWNERS, like the old gate); otherwise
+every REQUIRED suite status must be ``success`` - ci-basic always,
+ci-e2e for non-UT source or CI-pipeline paths, ci-e2e-a5 under
+ready-a5, ci-e2e-main2main under main2main (superseding precise); a
+required pending status yields a pending gate; missing CODEOWNERS
+approval fails the gate once ci-basic is green (PR #22133).
 
-- the ``nightly-failure`` label blocks everything, including a verified
-  waiver;
-- a verified ``skip_ci`` revert waiver passes the gate immediately (the
-  old gate skipped pre-commit, hence also the CODEOWNERS checks, for a
-  verified waiver - that behavior is preserved);
-- otherwise every REQUIRED suite status must be ``success``: ``ci-basic``
-  always; ``ci-e2e`` when the PR touches non-UT source or CI pipeline
-  paths; ``ci-e2e-a5`` under ``ready-a5``; ``ci-e2e-main2main`` under
-  ``main2main`` (main2main supersedes the precise suite);
-- any required status still ``pending`` yields a ``pending`` gate, so an
-  A5 run started after precise passed holds the gate open until it ends;
-- a missing CODEOWNERS approval fails the gate once ci-basic is green
-  (on a lint-failed run the lint reason stands alone, PR #22133).
+Ownership guard: the status is written only when at least one suite
+status exists on the SHA, or the PR carries ``skip_ci`` (a /ci skip
+evaluation must produce the gate a revert merges against). PRs on the
+frozen release-branch flow are left alone. Status/artifact reads fail
+CLOSED (a red gate re-evaluates on the next trigger); the nightly label
+read fails open.
 
-Ownership guard: the gate status is written only when at least one of the
-four suite statuses already exists on the head SHA, or the PR carries the
-``skip_ci`` label (a /ci skip evaluation must produce the gate status a
-revert PR merges against). PRs that never ran the new flow - release
-branches on the frozen pr_test.yaml flow, or main PRs before the first
-``/ci run`` - are left alone: the old flow or the absent status keeps
-owning the merge decision, and Branch Protection blocks the merge.
+Runs from bot_ci_gate_status.yaml on completed PR CI runs, the review
+relay, and the ``ci-gate-evaluate`` dispatch (/ci skip, /ci
+ignore-owner, the nightly-result bot). Needs a PAT: status writes on
+fork heads require a user token.
 
-Fail-open vs fail-closed: statuses and artifacts drive the merge gate, so
-their read failures fail CLOSED (a red gate re-evaluates on the next
-trigger; a silently green one could merge untested code). The nightly
-label read fails open, like the old in-run gate.
-
-Environment inputs: ``GITHUB_REPOSITORY``, ``GH_TOKEN`` (PAT; status
-writes on fork heads need a user token), ``GITHUB_SERVER_URL`` and
-``GITHUB_RUN_ID`` (default target URL), ``RUNNER_TEMP`` and the env vars
-codeowner_gate.py reads for its output files.
+Environment: ``GITHUB_REPOSITORY``, ``GH_TOKEN``, ``GITHUB_SERVER_URL``,
+``GITHUB_RUN_ID``, ``RUNNER_TEMP`` plus the env vars codeowner_gate.py
+reads for its output files.
 """
 
 from __future__ import annotations

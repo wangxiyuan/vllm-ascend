@@ -17,50 +17,31 @@
 
 name: PR CI
 
-# ============ Reader's guide: one workflow, four modes ============
+# ============ Reader's guide ============
 #
-# This is the whole PR gate (RFC #26486). ONE workflow serves four modes;
-# the trigger decides the mode, and every job's `if` reads it:
+# ONE workflow, FOUR modes; the trigger picks the mode, job ifs read it:
 #
-#   Trigger                        | Mode       | What runs                    | Status written
-#   -------------------------------+------------+------------------------------+----------------
-#   pull_request opened/reopened   | basic      | lightweight tier only        | ci-basic (via bot)
-#   /ci run  (run-command)         | e2e        | tier if needed + precise E2E | ci-e2e (+ ci-basic)
-#   /ci run + ready-a5 (a5-*)      | a5         | curated A5 suite             | ci-e2e-a5
-#   /ci run + main2main (mm-*)     | main2main  | full suite on both vLLM refs | ci-e2e-main2main
+#   Trigger                       | Mode      | Runs                        | Status
+#   ------------------------------+-----------+-----------------------------+------------------
+#   pull_request opened/reopened  | basic     | lightweight tier            | ci-basic (via bot)
+#   /ci run (run-command)         | e2e       | tier if needed + precise    | ci-e2e (+ ci-basic)
+#   /ci run + ready-a5 (a5-*)     | a5        | curated A5 suite            | ci-e2e-a5
+#   /ci run + main2main (mm-*)    | main2main | full suite, both vLLM refs  | ci-e2e-main2main
 #
-# The workflow NAME is deliberately "PR CI", not "E2E": the frozen release
-# branches still run their old workflow under that name, and the old
-# workflow_run bots (bot_ci_gate_comment, the old refresh pair) subscribe
-# to it. One file, one name, no cross-triggering.
+# The NAME is "PR CI" (not the release branches' "E2E") so the frozen
+# old-flow bots keep matching only their own runs. Concurrency groups carry
+# the mode, so suites never cancel each other. Each mode writes its own
+# commit status; nothing here writes the required ci-gate status - that is
+# ci_gate_status.py via bot_ci_gate_status.yaml, aggregating the four
+# statuses plus CODEOWNERS, the revert waiver and nightly-failure.
 #
-# Modes run in ISOLATED concurrency groups (the group key carries the
-# mode), so an A5 dispatch never cancels a precise run in flight. Each
-# mode writes its OWN commit status on the PR head SHA; nothing here
-# writes the required `ci-gate` status - that is the commit-status gate
-# (ci_gate_status.py, run by bot_ci_gate_status.yaml), which aggregates
-# the four suite statuses plus CODEOWNERS, the revert waiver and the
-# nightly-failure label. Per-suite statuses are what killed the old
-# cross-suite overwrite: adding ready-a5 after precise passed re-runs
-# only the A5 mode.
-#
-# Trigger rules:
-# - `synchronize` is deliberately absent: pushing a new commit starts
-#   nothing, so intermediate commits never occupy the NPU runners. The
-#   new head has no ci-gate status, so Branch Protection blocks the PR
-#   until someone comments /ci run (dispatch) or the PR is reopened
-#   (basic tier).
-# - Labels authorize scopes but trigger nothing: after a maintainer adds
-#   ready-precise / ready-a5 / main2main, someone comments /ci run.
-# - The e2e mode reads the PR's LIVE labels in its mode job: no label ->
-#   the lightweight tier only (skipped when ci-basic is already green on
-#   this head SHA); ready-precise -> + precise suite; ready-a5 ->
-#   additionally dispatches the a5 mode; main2main -> dispatches the
-#   dual-vLLM mode INSTEAD of the precise suite (the old truth-table row).
-# - The basic mode runs on pull_request events, where fork PRs receive
-#   NO secrets, so it never calls the API with a token and never writes
-#   its status directly: it packages the verdict as the ci-gate-result
-#   artifact and the gate bot publishes ci-basic from it.
+# synchronize deliberately triggers nothing: an untested commit has no
+# ci-gate status and Branch Protection blocks it until /ci run or a
+# reopen. Labels authorize scopes but trigger nothing: after a maintainer
+# adds ready-precise / ready-a5 / main2main, someone comments /ci run.
+# The basic mode runs on pull_request events, where fork PRs receive NO
+# secrets - it packages its verdict as an artifact and the gate bot
+# publishes ci-basic from it.
 #
 # ============ end reader's guide ============
 
@@ -690,7 +671,7 @@ jobs:
     # Canary for the OBS precision-test plug and gray-scale recommendation
     # (basic mode only; its masks must die in their own job). Nothing
     # consumes its outputs.
-    needs: [mode, context, pre-commit]
+    needs: [mode, pre-commit]
     if: >-
       ${{
         !cancelled() &&
@@ -1095,7 +1076,7 @@ jobs:
     # - a5 / main2main: write their own final status (the mode job wrote
     #   `pending` when the suite started).
     name: write suite status
-    needs: [mode, context, lint-image, pre-commit, select-tests, select-a5, cpu-ut, run-selected-tests, run-selected-tests-upstream, run-selected-tests-a5]
+    needs: [mode, context, pre-commit, select-tests, select-a5, cpu-ut, run-selected-tests, run-selected-tests-upstream, run-selected-tests-a5]
     if: ${{ !cancelled() && needs.mode.outputs.proceed == 'true' }}
     runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 5

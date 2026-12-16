@@ -17,37 +17,30 @@
 
 name: Handle /run Command
 
-# LEGACY SHIM (RFC #26486 phase 4 transition). On branches that carry the
-# merged PR CI workflow, `/run` and `/ci run` are executed by the new
-# pr_test.yaml directly - no label, no event re-emission. This handler
-# remains ONLY for the frozen release branches whose own pr_test.yaml
-# still subscribes to `pull_request: labeled` and needs the `ci-run`
-# label re-armed to start a run.
+# LEGACY SHIM (RFC #26486 phase 4 transition). Branches carrying the
+# merged PR CI workflow are served by pr_test.yaml directly - no label,
+# no event re-emission. This handler remains ONLY for the frozen release
+# branches whose own pr_test.yaml still subscribes to `pull_request:
+# labeled` and needs the `ci-run` label re-armed to start a run.
 #
-# Every `run-command` repository dispatch reaches BOTH handlers (both
-# listen on the default branch), so ownership is decided by the BASE
-# BRANCH's files: if the base carries _pr_context.yaml (the marker only
-# the new flow ships), the new flow owns the request and this shim exits
-# silently; if it carries only the frozen pr_test.yaml, this shim serves
-# it and the new workflow exits. A base with neither file gets an
-# explicit "not covered" reply.
+# /run re-runs the PR gate (pr_test.yaml) on the *latest* commit of a PR
+# by re-emitting a `pull_request: labeled` event, so pr_test runs with
+# its normal event payload. A commit is only ever started once through
+# /run: once E2E has settled the head SHA, further /run comments are
+# refused (a pass has nothing to prove; a failure is retried far more
+# cheaply with /rerun, failed jobs only). A cancelled run is not a
+# verdict on the code and keeps the commit eligible.
 #
-# Removal plan: once the release branches carry the split workflows (or
-# are retired), delete this file together with the `ci-run` label
-# subscription notes in pr_test.yaml's successors.
+# Ownership: every run-command dispatch reaches BOTH this shim and the
+# new pr_test.yaml (both listen on the default branch). The BASE
+# BRANCH's files decide - _pr_context.yaml only exists on new-flow
+# branches, so its presence hands the request to the new workflow and
+# this shim exits silently; the frozen pr_test.yaml hands it here; a
+# base with neither file gets an explicit "not covered" reply.
+#
+# Removal plan: once the release branches carry the merged workflow (or
+# are retired), delete this file together with the ci-run label.
 
-# /run re-runs the PR gate (pr_test.yaml) on the *latest* commit of a PR.
-# pr_test.yaml deliberately no longer triggers on `synchronize`, so a
-# commit is only tested when someone asks for it. Rather than duplicating
-# the whole job graph here, this handler re-emits a `pull_request: labeled`
-# event for the PR, which lets pr_test run with its normal event payload.
-#
-# A commit is only ever started once through /run. Once E2E has settled the
-# head SHA, further /run comments are refused: a pass has nothing left to
-# prove, and a failure is retried far more cheaply with /rerun (failed jobs
-# only). Settled means the newest completed run concluded success, failure,
-# timeout or startup failure — a cancelled run is not a verdict on the code
-# and keeps the commit eligible.
 on:
   repository_dispatch:
     types: [run-command]

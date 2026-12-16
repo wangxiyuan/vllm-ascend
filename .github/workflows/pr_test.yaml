@@ -126,6 +126,7 @@ jobs:
       proceed: ${{ steps.resolve.outputs.proceed }}
       refuse_state: ${{ steps.resolve.outputs.refuse_state }}
       refuse_reason: ${{ steps.resolve.outputs.refuse_reason }}
+      guard: ${{ steps.resolve.outputs.guard }}
       pr_number: ${{ steps.resolve.outputs.pr_number }}
       head_sha: ${{ steps.resolve.outputs.head_sha }}
       base_ref: ${{ steps.resolve.outputs.base_ref }}

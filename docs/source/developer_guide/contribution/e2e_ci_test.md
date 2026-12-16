@@ -101,3 +101,5 @@ mapping. The canonical routing table lives in
 
 - Only the PR author or users with triage permission or above can use the comment
   trigger. Ask the PR author or a maintainer to post the `/ci e2e` comment instead.
+
+Fork-level CI wiring validation branch (safe to delete).

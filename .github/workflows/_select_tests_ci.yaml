@@ -65,13 +65,13 @@ on:
         type: string
       has_main2main:
         required: true
-        type: string
+        type: boolean
       has_ready_precise:
         required: true
-        type: string
+        type: boolean
       has_no_run_label:
         required: true
-        type: string
+        type: boolean
       status_context:
         description: 'The suite context this selection serves (ci-basic, ci-e2e, ci-e2e-main2main).'
         required: true
@@ -167,7 +167,7 @@ jobs:
       - name: Download test case map and coverage package
         # Only the recommendation branch consults these artifacts; main2main
         # and pipeline-only runs skip the download entirely.
-        if: ${{ inputs.has_main2main != 'true' && !(inputs.ci_pipeline_logic == 'true' && inputs.src != 'true') && (inputs.has_no_run_label == 'true' || inputs.has_ready_precise == 'true') }}
+        if: ${{ inputs.has_main2main != true && !(inputs.ci_pipeline_logic == 'true' && inputs.src != 'true') && (inputs.has_no_run_label == true || inputs.has_ready_precise == true) }}
         env:
           BASE_REF: ${{ inputs.base_ref }}
         run: |
@@ -217,7 +217,7 @@ jobs:
 
       - name: Recommend tests for current PR
         id: recommend
-        if: ${{ inputs.has_main2main != 'true' && !(inputs.ci_pipeline_logic == 'true' && inputs.src != 'true') && (inputs.has_no_run_label == 'true' || inputs.has_ready_precise == 'true') }}
+        if: ${{ inputs.has_main2main != true && !(inputs.ci_pipeline_logic == 'true' && inputs.src != 'true') && (inputs.has_no_run_label == true || inputs.has_ready_precise == true) }}
         run: |
           set -euo pipefail
           PR_SPEC="${{ github.repository }}#${{ inputs.pr_number }}"
@@ -232,7 +232,7 @@ jobs:
       # Also skip when the PR has no src paths. Do not skip this job:
       # ready-precise runs depend on the recommendation succeeding.
       - name: Merge extra tests from YAML
-        if: ${{ inputs.src == 'true' && (inputs.has_no_run_label == 'true' || inputs.has_ready_precise == 'true') }}
+        if: ${{ inputs.src == 'true' && (inputs.has_no_run_label == true || inputs.has_ready_precise == true) }}
         run: |
           set -euo pipefail
           EXTRA_OBJECT="${COVERAGE_EXTRA_OBJECT:-}"

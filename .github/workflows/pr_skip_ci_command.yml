@@ -183,7 +183,10 @@ jobs:
             echo "::error::Removing the skip_ci label failed (HTTP $CODE)."
             exit 1
           fi
-          [ "$CODE" = "204" ] && echo "removed=true" >> "$GITHUB_OUTPUT" || echo "removed=false" >> "$GITHUB_OUTPUT"
+          if [ "$CODE" = "204" ]; then REMOVED=true; else REMOVED=false; fi
+          {
+            echo "removed=$REMOVED"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Request the gate evaluation
         id: evaluate

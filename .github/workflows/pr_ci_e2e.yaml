@@ -142,7 +142,19 @@ jobs:
           BASE_REF=$(printf '%s' "$PR" | jq -r '.base.ref')
           BASE_SHA=$(printf '%s' "$PR" | jq -r '.base.sha')
           LABELS=$(printf '%s' "$PR" | jq -r '[.labels[].name] | join("\n")')
-          has_label() { printf '%s' "$LABELS" | grep -qx "$1" && echo true || echo false; }
+          has_label() {
+            if printf '%s' "$LABELS" | grep -qx "$1"; then
+              echo true
+            else
+              echo false
+            fi
+          }
+
+          if { has_label ready-precise; has_label ready-a5; has_label main2main; } | grep -qx true; then
+            NO_RUN_LABEL=false
+          else
+            NO_RUN_LABEL=true
+          fi
 
           {
             echo "pr_number=$PAYLOAD_PR"
@@ -154,7 +166,7 @@ jobs:
             echo "has_ready_precise=$(has_label ready-precise)"
             echo "has_ready_a5=$(has_label ready-a5)"
             echo "has_main2main=$(has_label main2main)"
-            echo "has_no_run_label=$( { has_label ready-precise; has_label ready-a5; has_label main2main; } | grep -qx true && echo false || echo true)"
+            echo "has_no_run_label=$NO_RUN_LABEL"
             echo "comment_id=$COMMENT_ID"
           } >> "$GITHUB_OUTPUT"
 
@@ -168,9 +180,11 @@ jobs:
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
         run: |
           refuse() {
-            echo "proceed=false" >> "$GITHUB_OUTPUT"
-            echo "refuse_state=$1" >> "$GITHUB_OUTPUT"
-            echo "refuse_reason=$2" >> "$GITHUB_OUTPUT"
+            {
+              echo "proceed=false"
+              echo "refuse_state=$1"
+              echo "refuse_reason=$2"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           }
 
@@ -234,7 +248,10 @@ jobs:
           E2E=$(state_of ci-e2e) || fail_lookup "could not classify the ci-e2e status"
           A5=$(state_of ci-e2e-a5) || fail_lookup "could not classify the ci-e2e-a5 status"
           MM=$(state_of ci-e2e-main2main) || fail_lookup "could not classify the ci-e2e-main2main status"
-          echo "basic_missing=$([ "$BASIC" = "success" ] && echo false || echo true)" >> "$GITHUB_OUTPUT"
+          if [ "$BASIC" = "success" ]; then BASIC_OK=false; else BASIC_OK=true; fi
+          {
+            echo "basic_missing=$BASIC_OK"
+          } >> "$GITHUB_OUTPUT"
 
           # In-flight runs of any PR CI workflow on this SHA make /ci run
           # redundant: cancel-in-progress would tear them down mid-run.
@@ -254,9 +271,14 @@ jobs:
             # guard: an absent or failed ci-e2e on an unlabeled PR must not
             # block the /ci run that follows a freshly added ready-precise.
             echo "$BASIC"
-            [ "$HAS_MAIN2MAIN" = "true" ] && echo "$MM" || true
-            [ "$HAS_MAIN2MAIN" != "true" ] && [ "$HAS_READY_PRECISE" = "true" ] && echo "$E2E" || true
-            [ "$HAS_READY_A5" = "true" ] && echo "$A5" || true
+            if [ "$HAS_MAIN2MAIN" = "true" ]; then
+              echo "$MM"
+            elif [ "$HAS_READY_PRECISE" = "true" ]; then
+              echo "$E2E"
+            fi
+            if [ "$HAS_READY_A5" = "true" ]; then
+              echo "$A5"
+            fi
           }
           ALL="$(required_states)"
           if [ "$BUSY" -gt 0 ]; then
@@ -381,7 +403,7 @@ jobs:
       head_sha: ${{ needs.control.outputs.head_sha }}
       base_ref: ${{ needs.control.outputs.base_ref }}
       event_base_sha: ${{ needs.control.outputs.base_sha }}
-      has_main2main: 'false'
+      has_main2main: false
 
   pre-commit:
     # The lightweight lint tier, only when `ci-basic` is not already green
@@ -516,9 +538,9 @@ jobs:
       non_ut_src: ${{ needs.context.outputs.non_ut_src }}
       ci_pipeline_logic: ${{ needs.context.outputs.ci_pipeline_logic }}
       ut_relevant: ${{ needs.context.outputs.ut_relevant }}
-      has_main2main: 'false'
-      has_ready_precise: ${{ needs.control.outputs.has_ready_precise }}
-      has_no_run_label: ${{ needs.control.outputs.has_no_run_label }}
+      has_main2main: false
+      has_ready_precise: ${{ needs.control.outputs.has_ready_precise == 'true' }}
+      has_no_run_label: ${{ needs.control.outputs.has_no_run_label == 'true' }}
       status_context: ci-e2e
 
   cpu-ut:
@@ -569,7 +591,7 @@ jobs:
       base_sha: ${{ needs.select-tests.outputs.base_sha }}
 
   run-selected-tests:
-    needs: [control, context, select-tests, cpu-ut, prepare-csrc-cache]
+    needs: [control, context, pre-commit, select-tests, cpu-ut, prepare-csrc-cache]
     # The precise NPU suite requires the ready-precise label - an unlabeled
     # /ci run stops at the lightweight tier and write-status records the
     # missing label. UT gating: a selection with no UT skips cpu-ut and
@@ -607,7 +629,7 @@ jobs:
       test_groups: ${{ needs.select-tests.outputs.test_groups }}
 
   run-selected-tests-upstream:
-    needs: [control, context, select-tests, cpu-ut, prepare-csrc-cache]
+    needs: [control, context, pre-commit, select-tests, cpu-ut, prepare-csrc-cache]
     if: >-
       ${{
         !cancelled() &&

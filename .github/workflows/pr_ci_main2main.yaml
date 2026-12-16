@@ -115,7 +115,7 @@ jobs:
       event_base_sha: ${{ needs.control.outputs.base_sha }}
       # Widen the NPU matrix to both the verified vLLM main commit and the
       # matched release tag; resolve_vllm_refs.py owns the policy.
-      has_main2main: 'true'
+      has_main2main: true
 
   select-tests:
     needs: [control, context]
@@ -136,9 +136,9 @@ jobs:
       ci_pipeline_logic: ${{ needs.context.outputs.ci_pipeline_logic }}
       ut_relevant: ${{ needs.context.outputs.ut_relevant }}
       # mode=all: the full suite, no coverage recommendation.
-      has_main2main: 'true'
-      has_ready_precise: 'false'
-      has_no_run_label: 'false'
+      has_main2main: true
+      has_ready_precise: false
+      has_no_run_label: false
       status_context: ci-e2e-main2main
 
   cpu-ut:

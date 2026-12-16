@@ -111,7 +111,7 @@ jobs:
       head_sha: ${{ needs.control.outputs.head_sha }}
       base_ref: ${{ needs.control.outputs.base_ref }}
       event_base_sha: ${{ needs.control.outputs.base_sha }}
-      has_main2main: 'false'
+      has_main2main: false
 
   select-a5:
     needs: [control, context]

@@ -92,7 +92,9 @@ class TestVerdicts:
         assert verdict.reasons == []
 
     def test_docs_only_pr_passes_on_ci_basic_alone(self):
-        gate = cgs.GateInput(labels=set(), suites=green({}, ["ci-basic"]), context_facts=source_facts(non_ut_src="false", src="false"))
+        gate = cgs.GateInput(
+            labels=set(), suites=green({}, ["ci-basic"]), context_facts=source_facts(non_ut_src="false", src="false")
+        )
         assert cgs.build_verdict(gate).state == "success"
 
     def test_untested_commit_fails_with_run_hint(self):
@@ -113,20 +115,26 @@ class TestVerdicts:
         packaged = "The 'ready-precise' selected tests ended as 'failure'..."
         suites = green({}, ["ci-basic"])
         suites["ci-e2e"] = suite("failure", packaged)
-        verdict = cgs.build_verdict(cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts()))
+        verdict = cgs.build_verdict(
+            cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts())
+        )
         assert verdict.state == "failure"
         assert verdict.reasons == [packaged]
 
     def test_suite_error_is_not_success(self):
         suites = green({}, ["ci-basic", "ci-e2e"])
         suites["ci-e2e"] = suite("error")
-        verdict = cgs.build_verdict(cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts()))
+        verdict = cgs.build_verdict(
+            cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts())
+        )
         assert verdict.state == "failure"
 
     def test_pending_suite_yields_pending_gate(self):
         suites = green({}, ["ci-basic"])
         suites["ci-e2e"] = suite("pending")
-        verdict = cgs.build_verdict(cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts()))
+        verdict = cgs.build_verdict(
+            cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts())
+        )
         assert verdict.state == "pending"
         assert verdict.reasons == []
         assert verdict.description == "waiting for the required CI suites to finish"
@@ -154,7 +162,9 @@ class TestVerdicts:
         assert verdict.reasons[0] == cgs.NIGHTLY_FAILURE_REASON
 
     def test_main2main_green_passes_without_precise(self):
-        gate = cgs.GateInput(labels={"main2main"}, suites=green({}, ["ci-basic", "ci-e2e-main2main"]), context_facts=source_facts())
+        gate = cgs.GateInput(
+            labels={"main2main"}, suites=green({}, ["ci-basic", "ci-e2e-main2main"]), context_facts=source_facts()
+        )
         assert cgs.build_verdict(gate).state == "success"
 
 
@@ -354,7 +364,9 @@ class TestReport:
         assert "https://example/runs/1" in report
 
     def test_success_report_is_a_tip(self):
-        gate = cgs.GateInput(labels=set(), suites=green({}, ["ci-basic"]), context_facts=source_facts(non_ut_src="false", src="false"))
+        gate = cgs.GateInput(
+            labels=set(), suites=green({}, ["ci-basic"]), context_facts=source_facts(non_ut_src="false", src="false")
+        )
         report = cgs.render_report(cgs.build_verdict(gate), gate, "u")
         assert "> [!TIP]" in report
 

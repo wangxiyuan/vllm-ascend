@@ -46,9 +46,9 @@ on:
         required: true
         type: string
       has_main2main:
-        description: '"true" widens main to the release tag for the NPU matrix (main2main workflow only).'
+        description: 'Widen main to the release tag for the NPU matrix (main2main workflow only).'
         required: true
-        type: string
+        type: boolean
     outputs:
       src:
         description: 'Any source path changed (incl. tests/ut).'

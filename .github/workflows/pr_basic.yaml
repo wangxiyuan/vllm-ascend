@@ -79,7 +79,7 @@ jobs:
       head_sha: ${{ github.event.pull_request.head.sha }}
       base_ref: ${{ github.base_ref }}
       event_base_sha: ${{ github.event.pull_request.base.sha }}
-      has_main2main: 'false'
+      has_main2main: false
 
   pre-commit:
     # Fetches the PR title via the GitHub API, which needs pull-requests: read.
@@ -295,9 +295,9 @@ jobs:
       non_ut_src: ${{ needs.context.outputs.non_ut_src }}
       ci_pipeline_logic: ${{ needs.context.outputs.ci_pipeline_logic }}
       ut_relevant: ${{ needs.context.outputs.ut_relevant }}
-      has_main2main: 'false'
-      has_ready_precise: 'false'
-      has_no_run_label: 'true'
+      has_main2main: false
+      has_ready_precise: false
+      has_no_run_label: true
       status_context: ci-basic
 
   cpu-ut:
@@ -415,33 +415,18 @@ jobs:
           if-no-files-found: error
           path: ${{ runner.temp }}/ci-gate-result/ci-gate-result.json
 
-      - name: Write the ci-basic commit status
-        if: ${{ steps.verdict.outputs.state != '' }}
-        env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
-          STATE: ${{ steps.verdict.outputs.state }}
-          REASON: ${{ steps.verdict.outputs.reason }}
-          SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          DESCRIPTION=$(python3 -c "import os; print((os.environ['REASON'] or 'lint, selection and CPU UT passed')[:120])")
-          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${{ github.repository }}/statuses/$SHA" \
-            -d "$(python3 -c "
-          import json, os
-          print(json.dumps({
-              'state': os.environ['STATE'],
-              'context': 'ci-basic',
-              'description': os.environ['DESCRIPTION'],
-              'target_url': os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'],
-          }))
-          ")")
-          if [ "$CODE" != "201" ]; then
-            echo "::error::Writing the ci-basic status failed (HTTP $CODE)."
-            exit 1
-          fi
-          echo "ci-basic $STATE written on $SHA"
+      - name: Publish the ci-basic status (by the gate bot)
+        # The status itself is NOT written here: this workflow runs on
+        # pull_request events, and a fork PR's run receives no secrets at
+        # all - PAT_TOKEN is empty there and a status write on the fork
+        # head SHA would always fail (observed on the first run of this
+        # PR). The packaging step above uploads the verdict as an
+        # artifact instead, and bot_ci_gate_status.yaml (workflow_run,
+        # trusted base context) publishes `ci-basic` from it before the
+        # gate evaluator runs. The dispatch-driven suites (pr_ci_e2e /
+        # pr_ci_a5 / pr_ci_main2main) run in the base context and write
+        # their own statuses directly.
+        run: echo "ci-basic verdict packaged for the CI Gate Status bot."
 
       - name: Write PR context for the coverage-comment bot
         # The workflow_run-triggered post_fork_coverage_comment.yaml sees an

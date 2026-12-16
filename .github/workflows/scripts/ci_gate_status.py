@@ -195,14 +195,8 @@ def suite_reason(context: str, suite: SuiteInput) -> str:
             " comments `/ci run`."
         )
     if context == "ci-e2e-a5":
-        return (
-            "'ready-a5' is set but the A5 suite has not run on this commit yet."
-            " Comment `/ci run` to request it."
-        )
-    return (
-        "'main2main' is set but the dual-vLLM suite has not run on this"
-        " commit yet. Comment `/ci run` to request it."
-    )
+        return "'ready-a5' is set but the A5 suite has not run on this commit yet. Comment `/ci run` to request it."
+    return "'main2main' is set but the dual-vLLM suite has not run on this commit yet. Comment `/ci run` to request it."
 
 
 def build_verdict(gate: GateInput) -> GateVerdict:
@@ -215,8 +209,7 @@ def build_verdict(gate: GateInput) -> GateVerdict:
 
     if "skip_ci" in gate.labels and not gate.waiver_verified and gate.waiver_ineligible_reason:
         reasons.append(
-            f"The skip_ci label does not grant a waiver: {gate.waiver_ineligible_reason}"
-            " Regular CI applies."
+            f"The skip_ci label does not grant a waiver: {gate.waiver_ineligible_reason} Regular CI applies."
         )
 
     required = required_suites(gate.labels, gate.context_facts)
@@ -488,9 +481,7 @@ def run_codeowners_checks(pr_number: int) -> tuple[bool, list[str]]:
     if failures.exists():
         missing = [line for line in failures.read_text(encoding="utf-8").splitlines() if line.strip()]
         if missing:
-            reasons.append(
-                "Files still missing owner approval:\n" + "\n".join(f"  - {line}" for line in missing)
-            )
+            reasons.append("Files still missing owner approval:\n" + "\n".join(f"  - {line}" for line in missing))
     return ok, reasons
 
 

@@ -351,8 +351,7 @@ Conflict resolution runs the `main2main_flow` agent under deterministic guards
 Python syntax errors survive). A failed resolution aborts and leaves the branch
 untouched. `--resolve-review` pushes a follow-up commit, replies to every item,
 resolves the human threads it fixed, and asks AI review to validate the result.
-Both actions request E2E on the new head, because `pr_test.yaml` does not run on
-`synchronize`.
+Both actions request E2E on the new head, because pushing does not run CI on its own.
 
 `--fix` runs a four-stage chain inside the shared `_main2main_pr_job.yaml`
 reusable workflow (mode `fix`): **scan** collects the
@@ -405,7 +404,7 @@ Only jobs that did not complete successfully are re-run (failed, cancelled, time
 
 ### /ci cancel
 
-Force-cancel all workflow runs on the current PR commit. This cancels runs directly triggered on the PR head commit, such as the automatic E2E CI workflow (`pr_test.yaml`). Workflows triggered by slash commands (e.g., `/ci e2e`, `/ci rerun`, `/ci download`, `/ci nightly`) or downstream nightly/weekly workflows are **not** affected, as those run on the `main` branch.
+Force-cancel all workflow runs on the current PR commit. This cancels runs directly triggered on the PR head commit, such as the automatic and `/ci run`-triggered PR CI workflows. Workflows triggered by slash commands (e.g., `/ci e2e`, `/ci rerun`, `/ci download`, `/ci nightly`) or downstream nightly/weekly workflows are **not** affected, as those run on the `main` branch.
 
 **Scope:**
 

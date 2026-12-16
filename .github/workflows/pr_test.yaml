@@ -1,0 +1,1335 @@
+#
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+name: PR CI
+
+# ============ Reader's guide: one workflow, four modes ============
+#
+# This is the whole PR gate (RFC #26486). ONE workflow serves four modes;
+# the trigger decides the mode, and every job's `if` reads it:
+#
+#   Trigger                        | Mode       | What runs                    | Status written
+#   -------------------------------+------------+------------------------------+----------------
+#   pull_request opened/reopened   | basic      | lightweight tier only        | ci-basic (via bot)
+#   /ci run  (run-command)         | e2e        | tier if needed + precise E2E | ci-e2e (+ ci-basic)
+#   /ci run + ready-a5 (a5-*)      | a5         | curated A5 suite             | ci-e2e-a5
+#   /ci run + main2main (mm-*)     | main2main  | full suite on both vLLM refs | ci-e2e-main2main
+#
+# The workflow NAME is deliberately "PR CI", not "E2E": the frozen release
+# branches still run their old workflow under that name, and the old
+# workflow_run bots (bot_ci_gate_comment, the old refresh pair) subscribe
+# to it. One file, one name, no cross-triggering.
+#
+# Modes run in ISOLATED concurrency groups (the group key carries the
+# mode), so an A5 dispatch never cancels a precise run in flight. Each
+# mode writes its OWN commit status on the PR head SHA; nothing here
+# writes the required `ci-gate` status - that is the commit-status gate
+# (ci_gate_status.py, run by bot_ci_gate_status.yaml), which aggregates
+# the four suite statuses plus CODEOWNERS, the revert waiver and the
+# nightly-failure label. Per-suite statuses are what killed the old
+# cross-suite overwrite: adding ready-a5 after precise passed re-runs
+# only the A5 mode.
+#
+# Trigger rules:
+# - `synchronize` is deliberately absent: pushing a new commit starts
+#   nothing, so intermediate commits never occupy the NPU runners. The
+#   new head has no ci-gate status, so Branch Protection blocks the PR
+#   until someone comments /ci run (dispatch) or the PR is reopened
+#   (basic tier).
+# - Labels authorize scopes but trigger nothing: after a maintainer adds
+#   ready-precise / ready-a5 / main2main, someone comments /ci run.
+# - The e2e mode reads the PR's LIVE labels in its mode job: no label ->
+#   the lightweight tier only (skipped when ci-basic is already green on
+#   this head SHA); ready-precise -> + precise suite; ready-a5 ->
+#   additionally dispatches the a5 mode; main2main -> dispatches the
+#   dual-vLLM mode INSTEAD of the precise suite (the old truth-table row).
+# - The basic mode runs on pull_request events, where fork PRs receive
+#   NO secrets, so it never calls the API with a token and never writes
+#   its status directly: it packages the verdict as the ci-gate-result
+#   artifact and the gate bot publishes ci-basic from it.
+#
+# ============ end reader's guide ============
+
+run-name: >-
+  ${{ github.event_name == 'pull_request' &&
+      format('PR CI · basic · PR #{0}', github.event.pull_request.number) ||
+      format('PR CI · {0} · PR #{1}',
+             github.event.action == 'run-command' && 'e2e' || (github.event.action == 'a5-run-command' && 'a5' || 'main2main'),
+             github.event.client_payload.pull_request.number) }}
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+    branches:
+      - 'main'
+      - 'releases/v*'
+  repository_dispatch:
+    types: [run-command, a5-run-command, main2main-run-command]
+
+# Bash shells do not use ~/.profile or ~/.bashrc so these shells need to be
+# explicitly declared as "shell: bash -el {0}" on steps that need to be
+# properly activated.
+defaults:
+  run:
+    shell: bash -el {0}
+
+concurrency:
+  # One run per PR and MODE: the basic tier cancels on a rapid reopen, and
+  # each dispatched suite cancels only its own previous run. Modes must NOT
+  # share a group - the fan-out dispatches A5/main2main while the e2e run
+  # is still going, and they must not cancel each other.
+  group: >-
+    pr-ci-${{
+      github.event_name == 'pull_request' && 'basic' || github.event.action
+    }}-${{
+      github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pull_request.number
+    }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  # PR title lookups, the PR diff fetch in select-tests (test_selector.py),
+  # and dorny/paths-filter inside _pr_context.yaml all read PR data via
+  # the API. This scope also forms the permission ceiling GitHub applies
+  # to the reusable workflows called below.
+  pull-requests: read
+
+jobs:
+  mode:
+    # The single producer of the mode decision every downstream job reads.
+    # pull_request events resolve everything from the event payload (no
+    # secrets exist on fork PRs); dispatch modes verify the request live
+    # with PAT_TOKEN before writing their suite's pending status.
+    name: Resolve the trigger mode
+    runs-on: linux-amd64-cpu-2-hk
+    timeout-minutes: 10
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+    outputs:
+      mode: ${{ steps.resolve.outputs.mode }}
+      proceed: ${{ steps.resolve.outputs.proceed }}
+      refuse_state: ${{ steps.resolve.outputs.refuse_state }}
+      refuse_reason: ${{ steps.resolve.outputs.refuse_reason }}
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      base_ref: ${{ steps.resolve.outputs.base_ref }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+      comment_id: ${{ steps.resolve.outputs.comment_id }}
+      has_ready_precise: ${{ steps.resolve.outputs.has_ready_precise }}
+      has_ready_a5: ${{ steps.resolve.outputs.has_ready_a5 }}
+      has_main2main: ${{ steps.resolve.outputs.has_main2main }}
+      has_no_run_label: ${{ steps.resolve.outputs.has_no_run_label }}
+      basic_missing: ${{ steps.resolve.outputs.basic_missing }}
+    steps:
+      - name: Resolve mode and validate the request
+        id: resolve
+        env:
+          GITHUB_TOKEN: ${{ secrets.PAT_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          # pull_request events: everything comes from the payload, because
+          # a fork PR's run has no usable token.
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_NUMBER_EV: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA_EV: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_REF_EV: ${{ github.base_ref }}
+          PR_BASE_SHA_EV: ${{ github.event.pull_request.base.sha }}
+          PR_MERGED_EV: ${{ github.event.pull_request.merged }}
+          PR_STATE_EV: ${{ github.event.pull_request.state }}
+          COMMENT_ID_EV: ${{ github.event.comment.id }}
+          # repository_dispatch: the router's client payload. Values from it
+          # are only anchors; dispatch modes re-read the PR live with PAT.
+          PAYLOAD_PR: ${{ github.event.client_payload.pull_request.number }}
+          PAYLOAD_COMMENT: ${{ github.event.client_payload.github.payload.comment.id }}
+          PAYLOAD_ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
+          ACTOR_DISPATCH: ${{ github.event.client_payload.github.payload.comment.user.login }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          emit() {
+            printf '%s\n' "$@" >> "$GITHUB_OUTPUT"
+          }
+          has_label() {
+            if printf '%s' "$LABELS" | grep -qx "$1"; then
+              echo true
+            else
+              echo false
+            fi
+          }
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # ---------- basic mode: everything from the event ----------
+            LABELS=$(printf '%s' "$PR_LABELS_JSON" | jq -r '.[]')
+            emit "mode=basic"
+            emit "proceed=true"
+            emit "pr_number=$PR_NUMBER_EV"
+            emit "head_sha=$PR_HEAD_SHA_EV"
+            emit "base_ref=$PR_BASE_REF_EV"
+            emit "base_sha=$PR_BASE_SHA_EV"
+            emit "comment_id=$COMMENT_ID_EV"
+            emit "has_ready_precise=$(has_label ready-precise)"
+            emit "has_ready_a5=$(has_label ready-a5)"
+            emit "has_main2main=$(has_label main2main)"
+            if { has_label ready-precise; has_label ready-a5; has_label main2main; } | grep -qx true; then
+              emit "has_no_run_label=false"
+            else
+              emit "has_no_run_label=true"
+            fi
+            # The basic tier's ci-basic status is published by the gate bot
+            # from the run's result artifact (no secrets here to write it).
+            exit 0
+          fi
+
+          # ---------- dispatch modes: verify the request live ----------
+          case "$EVENT_ACTION" in
+            run-command) MODE=e2e ;;
+            a5-run-command) MODE=a5 ;;
+            *) MODE=main2main ;;
+          esac
+          emit "mode=$MODE"
+          emit "comment_id=$PAYLOAD_COMMENT"
+
+          refuse() {
+            {
+              echo "proceed=false"
+              echo "refuse_state=$1"
+              echo "refuse_reason=$2"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          # The e2e mode is the user-facing entry (/ci run) and enforces the
+          # author-or-triage+ rule; the a5/main2main modes are dispatched by
+          # it and re-verify the labels instead of the commenter.
+          ACTOR="$ACTOR_DISPATCH"
+          if [ "$MODE" = "e2e" ]; then
+            PR_AUTHOR=$(curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" \
+              "https://api.github.com/repos/$REPO/pulls/$PAYLOAD_PR" | jq -r '.user.login // empty')
+            if [ "$ACTOR" != "$PR_AUTHOR" ]; then
+              ROLE_NAME=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
+                "https://api.github.com/repos/$REPO/collaborators/$ACTOR/permission" | jq -r '.role_name // empty')
+              case "$ROLE_NAME" in
+                triage|write|maintain|admin) ;;
+                *)
+                  echo "::error::User $ACTOR is not the PR author and does not have triage+ permission."
+                  refuse unauthorized "only the PR author or users with triage+ permission can trigger /ci run"
+                  ;;
+              esac
+            fi
+          fi
+
+          PR=$(curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/$REPO/pulls/$PAYLOAD_PR")
+          STATE=$(printf '%s' "$PR" | jq -r '.state')
+          MERGED=$(printf '%s' "$PR" | jq -r '.merged')
+          HEAD_SHA=$(printf '%s' "$PR" | jq -r '.head.sha')
+          BASE_REF=$(printf '%s' "$PR" | jq -r '.base.ref')
+          BASE_SHA=$(printf '%s' "$PR" | jq -r '.base.sha')
+          LABELS=$(printf '%s' "$PR" | jq -r '[.labels[].name] | join("\n")')
+
+          if [ "$MERGED" = "true" ]; then
+            refuse refused "this pull request has already been merged"
+          fi
+          if [ "$STATE" != "open" ]; then
+            refuse refused "this pull request is no longer open (state: $STATE)"
+          fi
+          case "$BASE_REF" in
+            main|*-dev|releases/v*) ;;
+            *)
+              refuse refused "its base branch ($BASE_REF) is not covered by the PR CI workflow, which only runs for main, *-dev and releases/v*"
+              ;;
+          esac
+
+          # Which CI flow owns the base branch: branches carrying
+          # _pr_context.yaml use THIS workflow (dispatch runs are handled
+          # here); branches still carrying only the frozen legacy pr_test
+          # are served by the pr_run_command.yml shim via the ci-run label.
+          # Both handlers receive every run-command dispatch, so the file
+          # check is what keeps them from double-testing one PR.
+          NEW_FLOW=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/$REPO/contents/.github/workflows/_pr_context.yaml?ref=$BASE_REF")
+          if [ "$NEW_FLOW" != "200" ]; then
+            if curl -s -o /dev/null -w "%{http_code}" \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              "https://api.github.com/repos/$REPO/contents/.github/workflows/pr_test.yaml?ref=$BASE_REF" | grep -q 200; then
+              echo "::notice::Base branch $BASE_REF uses the legacy flow; the shim handles this dispatch."
+              exit 0  # proceed stays unset: no comment, no duplicate run
+            fi
+            refuse refused "its base branch ($BASE_REF) has neither the PR CI workflow nor the legacy pr_test flow"
+          fi
+
+          emit "pr_number=$PAYLOAD_PR"
+          emit "head_sha=$HEAD_SHA"
+          emit "base_ref=$BASE_REF"
+          emit "base_sha=$BASE_SHA"
+          emit "has_ready_precise=$(has_label ready-precise)"
+          emit "has_ready_a5=$(has_label ready-a5)"
+          emit "has_main2main=$(has_label main2main)"
+          if { has_label ready-precise; has_label ready-a5; has_label main2main; } | grep -qx true; then
+            emit "has_no_run_label=false"
+          else
+            emit "has_no_run_label=true"
+          fi
+
+          # The commit statuses on this head drive everything below. A
+          # suite marked pending only blocks when a PR CI run is actually
+          # in flight; a stale pending (its run was cancelled) lets a new
+          # request through, and the rerun overwrites the status at the end.
+          STATUSES=$(curl -sS --compressed -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/$REPO/commits/$HEAD_SHA/statuses?per_page=100")
+          state_of() {
+            printf '%s' "$STATUSES" | jq -r --arg c "$1" '[.[] | select(.context == $c)][0].state // ""'
+          }
+          BASIC=$(state_of ci-basic)
+          E2E=$(state_of ci-e2e)
+          A5=$(state_of ci-e2e-a5)
+          MM=$(state_of ci-e2e-main2main)
+          if [ "$BASIC" = "success" ]; then BASIC_MISSING=false; else BASIC_MISSING=true; fi
+          emit "basic_missing=$BASIC_MISSING"
+
+          if [ "$MODE" != "e2e" ]; then
+            # a5 / main2main are dispatched by the e2e mode's fan-out, which
+            # only fires once the lightweight tier is validated; re-verify
+            # that live, and skip silently when the suite already passed on
+            # this head (re-dispatching would only thrash runners).
+            if [ "$BASIC" != "success" ]; then
+              echo "::notice::ci-basic is not green on this commit; skipping the $MODE suite."
+              exit 0
+            fi
+            OWN=ci-e2e-a5
+            if [ "$MODE" = "main2main" ]; then
+              OWN=ci-e2e-main2main
+            fi
+            if [ "$(state_of "$OWN")" = "success" ]; then
+              echo "::notice::$OWN already passed on this commit; nothing to do."
+              exit 0
+            fi
+            emit "guard=idle"
+          else
+            # The e2e mode is the user-facing /ci run entry, so it carries
+            # the duplicate guard. Only suites the CURRENT labels authorize
+            # participate in the verdict: an absent or failed ci-e2e on an
+            # unlabeled PR must not block the /ci run that follows a freshly
+            # added ready-precise.
+            RUNS=$(curl -sS --compressed -H "Authorization: Bearer $GITHUB_TOKEN" \
+              "https://api.github.com/repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100")
+            IN_FLIGHT=$(printf '%s' "$RUNS" | jq '[.workflow_runs[]
+              | select(.path == ".github/workflows/pr_test.yaml" and .status != "completed")] | length')
+
+            is_pending() {
+              if [ "$1" = "pending" ] && [ "$IN_FLIGHT" -gt 0 ]; then
+                echo true
+              else
+                echo false
+              fi
+            }
+            if { is_pending "$BASIC"; is_pending "$E2E"; is_pending "$A5"; is_pending "$MM"; } | grep -qx true; then
+              emit "guard=busy"
+            else
+              REQUIRED="$BASIC"
+              if [ "$HAS_MAIN2MAIN" = "true" ]; then
+                REQUIRED="$REQUIRED
+              $MM"
+              elif [ "$HAS_READY_PRECISE" = "true" ]; then
+                REQUIRED="$REQUIRED
+              $E2E"
+              fi
+              if [ "$HAS_READY_A5" = "true" ]; then
+                REQUIRED="$REQUIRED
+              $A5"
+              fi
+              if printf '%s' "$REQUIRED" | grep -qxE "failure|error"; then
+                emit "guard=already_failed"
+              elif printf '%s' "$REQUIRED" | grep -qx ""; then
+                # Some label-required suite has not run yet: the request is
+                # new work (e.g. ready-precise just added), never
+                # already_passed.
+                emit "guard=idle"
+              else
+                emit "guard=already_passed"
+              fi
+            fi
+          fi
+
+          # The pending status is written only after every guard passed, so
+          # a refused request leaves no hanging status behind. The e2e mode
+          # records ci-basic pending too when it will run the tier itself.
+          write_pending() {
+            local context="$1"
+            local code
+            code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/statuses/$HEAD_SHA" \
+              -d "$(CTX="$context" python3 -c "
+          import json, os
+          print(json.dumps({
+              'state': 'pending',
+              'context': os.environ['CTX'],
+              'description': 'suite queued',
+              'target_url': os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'],
+          }))
+          ")")
+            echo "$context -> pending (HTTP $code)"
+          }
+
+          case "$MODE" in
+            e2e)
+              if [ "$HAS_MAIN2MAIN" != "true" ]; then
+                write_pending ci-e2e
+                if [ "$BASIC_MISSING" = "true" ]; then
+                  write_pending ci-basic
+                fi
+              fi
+              ;;
+            a5) write_pending ci-e2e-a5 ;;
+            main2main) write_pending ci-e2e-main2main ;;
+          esac
+          emit "proceed=true"
+
+  notify:
+    # The /ci run verdict on the PR (e2e mode only): the refusal reasons
+    # or the acceptance note with the scopes the run will execute. The
+    # basic mode and the dispatched a5/main2main modes stay silent - the
+    # commit statuses and the gate report carry their outcome.
+    needs: [mode]
+    if: >-
+      ${{
+        needs.mode.outputs.mode == 'e2e' &&
+        (needs.mode.outputs.refuse_state != '' ||
+         needs.mode.outputs.guard == 'busy' ||
+         needs.mode.outputs.guard == 'already_passed' ||
+         needs.mode.outputs.guard == 'already_failed' ||
+         needs.mode.outputs.guard == 'idle')
+      }}
+    runs-on: linux-amd64-cpu-1-hk
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Post unauthorized comment
+        if: needs.mode.outputs.refuse_state == 'unauthorized'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.repository }}
+          comment-id: ${{ needs.mode.outputs.comment_id }}
+          body: |
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci run` permission denied
+            > Only the PR author or users with triage+ permission can trigger `/ci run`.
+          reactions: confused
+
+      - name: Post refused comment
+        if: needs.mode.outputs.refuse_state == 'refused'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.repository }}
+          comment-id: ${{ needs.mode.outputs.comment_id }}
+          body: |
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci run` skipped
+            > Skipped because ${{ needs.mode.outputs.refuse_reason }}.
+          reactions: confused
+
+      - name: Post already-running comment
+        if: needs.mode.outputs.guard == 'busy'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.repository }}
+          comment-id: ${{ needs.mode.outputs.comment_id }}
+          body: |
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci run` skipped
+            > CI is already queued or running for commit `${{ needs.mode.outputs.head_sha }}`. Comment `/ci rerun` instead if you only want to retry failed jobs.
+          reactions: confused
+
+      - name: Post already-passed refusal
+        if: needs.mode.outputs.guard == 'already_passed'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.repository }}
+          comment-id: ${{ needs.mode.outputs.comment_id }}
+          body: |
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci run` ignored
+            > Every suite authorized by this PR's current labels already **passed** on commit `${{ needs.mode.outputs.head_sha }}`. Push a new commit if the code changed, or ask a maintainer to add a test label (`ready-precise` / `ready-a5` / `main2main`) and comment `/ci run` again to run the newly authorized suite.
+          reactions: confused
+
+      - name: Post already-failed refusal
+        if: needs.mode.outputs.guard == 'already_failed'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.repository }}
+          comment-id: ${{ needs.mode.outputs.comment_id }}
+          body: |
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci run` ignored
+            > CI already finished on commit `${{ needs.mode.outputs.head_sha }}` without passing. Comment `/ci rerun` instead to retry only the failed jobs.
+          reactions: confused
+
+      - name: Post accepted comment
+        if: >-
+          needs.mode.outputs.guard == 'idle' && needs.mode.outputs.proceed == 'true'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.repository }}
+          comment-id: ${{ needs.mode.outputs.comment_id }}
+          body: |
+            ***
+            > [!NOTE]
+            > **🤖 vLLM Ascend Bot** · `/ci run` accepted
+            > - **Commit**: `${{ needs.mode.outputs.head_sha }}`
+            > - **Scopes**: lightweight tier${{ needs.mode.outputs.has_ready_precise == 'true' && ' + precise E2E' || '' }}${{ needs.mode.outputs.has_ready_a5 == 'true' && ' + A5 suite' || '' }}${{ needs.mode.outputs.has_main2main == 'true' && ' + main2main dual-vLLM suite' || '' }}
+            > - **Progress**: [View PR checks](${{ github.server_url }}/${{ github.repository }}/pull/${{ needs.mode.outputs.pr_number }}/checks)
+          reactions: rocket
+
+  # ============ shared jobs (basic / e2e / a5 / main2main) ============
+
+  lint-image:
+    # Main and development branches use lint-main without allocating a resolver runner.
+    if: >-
+      ${{
+        startsWith(needs.mode.outputs.base_ref, 'releases/') &&
+        (needs.mode.outputs.mode == 'basic' || needs.mode.outputs.mode == 'e2e')
+      }}
+    uses: ./.github/workflows/_resolve_lint_image.yaml
+    needs: [mode]
+
+  context:
+    needs: [mode]
+    if: ${{ needs.mode.outputs.proceed == 'true' }}
+    uses: ./.github/workflows/_pr_context.yaml
+    with:
+      pr_number: ${{ needs.mode.outputs.pr_number }}
+      head_sha: ${{ needs.mode.outputs.head_sha }}
+      base_ref: ${{ needs.mode.outputs.base_ref }}
+      event_base_sha: ${{ needs.mode.outputs.base_sha }}
+      has_main2main: ${{ needs.mode.outputs.mode == 'main2main' }}
+
+  pre-commit:
+    # The lightweight lint tier: always for the basic mode; for the e2e
+    # mode only when `ci-basic` is not already green on this head SHA
+    # (incremental /ci run skips straight to E2E).
+    permissions:
+      contents: read
+      pull-requests: read
+    needs: [mode, context, lint-image]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.mode.outputs.proceed == 'true' &&
+        needs.context.result == 'success' &&
+        (needs.mode.outputs.mode == 'basic' ||
+         (needs.mode.outputs.mode == 'e2e' && needs.mode.outputs.basic_missing == 'true'))
+      }}
+    runs-on: linux-amd64-cpu-8-hk
+    container:
+      image: ${{ needs.lint-image.outputs.image || 'swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lint-main' }}
+    steps:
+      - name: Checkout vllm-project/vllm-ascend repo
+        uses: actions/checkout@v7
+        with:
+          # Gitleaks needs the base branch ref and history to scan the PR commits.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare CI metadata
+        id: meta
+        run: |
+          echo "::group::Copy problem matchers"
+          for matcher in actionlint markdownlint mypy; do
+            cp ".github/workflows/matchers/$matcher.json" "$RUNNER_TEMP/$matcher.json"
+          done
+          echo "::endgroup::"
+
+          echo "::group::Calculate pre-commit cache key"
+          PRE_COMMIT_HASH=$(sha256sum .pre-commit-config.yaml | awk '{print $1}')
+          echo "PRE_COMMIT_HASH=$PRE_COMMIT_HASH" >> "$GITHUB_OUTPUT"
+          echo "::endgroup::"
+
+      - name: Checkout vllm-project/vllm repo
+        uses: actions/checkout@v7
+        with:
+          repository: vllm-project/vllm
+          path: ./vllm-empty
+          # Static checking always uses the branch's verified main commit.
+          ref: ${{ needs.context.outputs.lint_vllm_ref }}
+          persist-credentials: false
+
+      - name: Install vllm-ascend dev (conditional)
+        if: needs.context.outputs.lint_tracker == 'true'
+        env:
+          UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://download.pytorch.org/whl/cpu"
+          UV_INDEX_STRATEGY: unsafe-best-match
+          UV_NO_CACHE: 1
+          UV_SYSTEM_PYTHON: 1
+        run: |
+          pip install uv
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          uv pip install -r requirements-dev.txt
+
+      - name: Install and run Gitleaks Secret Scan
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [[ -n "${GITHUB_BASE_REF:-}" ]]; then
+            if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+              git fetch --no-tags --unshallow origin "$(git rev-parse HEAD)"
+            fi
+            git fetch --no-tags origin \
+              "+refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
+          fi
+          chmod +x .github/workflows/scripts/gitleaks.sh
+          .github/workflows/scripts/gitleaks.sh
+
+      - name: Restore pre-commit cache
+        uses: runs-on/cache/restore@v5
+        env:
+          RUNS_ON_S3_BUCKET_CACHE: ascend-ci-cache-hk
+          RUNS_ON_S3_BUCKET_ENDPOINT: https://obs.ap-southeast-1.myhuaweicloud.com
+          RUNS_ON_S3_FORCE_PATH_STYLE: "false"
+          AWS_S3_FORCE_PATH_STYLE: "false"
+          AWS_REGION: ap-southeast-1
+        with:
+          path: /tmp/pre-commit-cache
+          key: pre-commit-${{ steps.meta.outputs.PRE_COMMIT_HASH }}
+
+      - name: Register problem matchers
+        run: |
+          for matcher in actionlint markdownlint mypy; do
+            echo "::add-matcher::$RUNNER_TEMP/$matcher.json"
+          done
+
+      - name: Run pre-commit
+        timeout-minutes: 10
+        env:
+          PRE_COMMIT_HOME: /tmp/pre-commit-cache
+          PRE_COMMIT_COLOR: always
+          FORCE_COLOR: "1"
+          TERM: xterm-256color
+          SHELLCHECK_OPTS: "--exclude=SC2046,SC2006,SC2086"
+          GOPROXY: https://repo.huaweicloud.com/repository/goproxy/
+          GONOSUMDB: '*'
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          pre-commit run --all-files --hook-stage manual --show-diff-on-failure
+
+      - name: Run mypy for Python 3.10, 3.11 and 3.12 in parallel
+        run: |
+          python3 -m pip install --no-deps 'msgspec==0.22.0'
+          PYTHONPATH="$PYTHONPATH:$(pwd)/vllm-empty"
+          export PYTHONPATH
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 .github/workflows/scripts/run_mypy_parallel.py
+
+  precision-test-plug:
+    # Canary for the OBS precision-test plug and gray-scale recommendation
+    # (basic mode only; its masks must die in their own job). Nothing
+    # consumes its outputs.
+    needs: [mode, context, pre-commit]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.mode.outputs.mode == 'basic' &&
+        needs.pre-commit.result == 'success'
+      }}
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout vllm-ascend scripts
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Download test case map and coverage package
+        env:
+          BASE_REF: ${{ needs.mode.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+          OBS="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test"
+          suffix=""
+          pointer_code=$(curl -sSL --retry 3 --retry-delay 5 \
+            -o coverage_release_branch.txt -w "%{http_code}" \
+            "${OBS}/coverage_release_branch.txt" || echo "000")
+          if [ "${pointer_code}" = "200" ] && [ -s coverage_release_branch.txt ]; then
+            release_branch=$(tr -d '[:space:]' < coverage_release_branch.txt)
+            if [ "${BASE_REF}" = "${release_branch}" ] \
+              && [[ "${release_branch}" =~ ^releases/(v[0-9][0-9A-Za-z._-]*)$ ]]; then
+              suffix="${BASH_REMATCH[1]}"
+            fi
+          fi
+          if [ -n "${suffix}" ]; then
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/test_case_map-${suffix}.json" -o test_case_map.json
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/coverage-${suffix}.tar" -o coverage.tar
+          else
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/test_case_map.json" -o test_case_map.json
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/coverage.tar" -o coverage.tar
+          fi
+          tar xf coverage.tar vllm-ascend/covstub
+          test -d vllm-ascend/covstub
+
+      - name: Recommend tests for current PR with plug
+        uses: lb-actions/precision-test@v1.1.4
+        with:
+          operator-repo-root: ${{ github.workspace }}
+          repo: vllm_ascend
+          github-pr: ${{ github.repository }}#${{ needs.mode.outputs.pr_number }}
+          source-dir: ./vllm-ascend/covstub
+          map-file: test_case_map.json
+
+  select-tests:
+    needs: [mode, context, pre-commit]
+    # basic: the unlabeled recommendation (or the smoke pair for a
+    # pipeline-only PR); e2e: the same, under the mode's label facts,
+    # re-selected fresh for this head SHA; main2main: the full suite.
+    # The e2e mode deliberately passes has_main2main=false - the
+    # dual-vLLM suite is the main2main mode. ready-a5 alone selects
+    # nothing here (select-a5 owns that suite).
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.mode.outputs.proceed == 'true' &&
+        needs.context.result == 'success' &&
+        (
+          (needs.mode.outputs.mode == 'basic' && needs.pre-commit.result == 'success') ||
+          (needs.mode.outputs.mode == 'e2e' &&
+           needs.mode.outputs.has_main2main != 'true' &&
+           (needs.mode.outputs.has_ready_precise == 'true' ||
+            needs.mode.outputs.has_no_run_label == 'true')) ||
+          needs.mode.outputs.mode == 'main2main'
+        )
+      }}
+    uses: ./.github/workflows/_select_tests_ci.yaml
+    with:
+      pr_number: ${{ needs.mode.outputs.pr_number }}
+      head_sha: ${{ needs.mode.outputs.head_sha }}
+      base_ref: ${{ needs.mode.outputs.base_ref }}
+      event_base_sha: ${{ needs.mode.outputs.base_sha }}
+      src: ${{ needs.context.outputs.src }}
+      non_ut_src: ${{ needs.context.outputs.non_ut_src }}
+      ci_pipeline_logic: ${{ needs.context.outputs.ci_pipeline_logic }}
+      ut_relevant: ${{ needs.context.outputs.ut_relevant }}
+      has_main2main: ${{ needs.mode.outputs.mode == 'main2main' }}
+      has_ready_precise: ${{ needs.mode.outputs.has_ready_precise == 'true' }}
+      has_no_run_label: ${{ needs.mode.outputs.has_no_run_label == 'true' }}
+      status_context: ${{ needs.mode.outputs.mode == 'basic' && 'ci-basic' || (needs.mode.outputs.mode == 'e2e' && 'ci-e2e' || 'ci-e2e-main2main') }}
+
+  select-a5:
+    # The curated A5 suite (a5 mode only). Skipped on PRs whose diff
+    # touches no A5-relevant path; write-status then records a green
+    # "not needed" verdict, matching the old noop-a5 semantics.
+    needs: [mode, context]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.mode.outputs.mode == 'a5' &&
+        needs.mode.outputs.proceed == 'true' &&
+        needs.context.result == 'success' &&
+        (needs.context.outputs.src == 'true' || needs.context.outputs.ci_pipeline_logic == 'true')
+      }}
+    runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+    outputs:
+      has_tests: ${{ steps.select.outputs.has_tests }}
+      test_groups: ${{ steps.select.outputs.test_groups }}
+      base_sha: ${{ steps.snapshot.outputs.base_sha }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout the PR head
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.mode.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve source snapshot
+        id: snapshot
+        env:
+          BASE_REF: ${{ needs.mode.outputs.base_ref }}
+          EVENT_BASE_SHA: ${{ needs.mode.outputs.base_sha }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git config user.name "vllm-ascend-ci"
+          git config user.email "vllm-ascend-ci@users.noreply.github.com"
+          git fetch origin "$BASE_REF"
+          BASE_SHA=$(git rev-parse FETCH_HEAD)
+          git rebase "$BASE_SHA"
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Select the A5 suite
+        id: select
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 .github/workflows/scripts/select_tests.py \
+            --curated a5 \
+            --runner-label-override linux-aarch64-a5-fed-4
+
+  cpu-ut:
+    # basic: the selection's UT suite; e2e: only when the tier was not
+    # already validated by a green ci-basic; main2main: part of the full
+    # dual-vLLM suite (both refs on main). The a5 mode does not run it:
+    # its control requires ci-basic green, which already covered UT.
+    name: cpu-ut (vllm@${{ matrix.vllm }})
+    needs: [mode, context, select-tests]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.mode.outputs.proceed == 'true' &&
+        needs.context.result == 'success' &&
+        needs.select-tests.result == 'success' &&
+        needs.select-tests.outputs.has_ut == 'true' &&
+        (needs.mode.outputs.mode == 'basic' ||
+         (needs.mode.outputs.mode == 'e2e' && needs.mode.outputs.basic_missing == 'true') ||
+         needs.mode.outputs.mode == 'main2main')
+      }}
+    strategy:
+      fail-fast: false
+      matrix:
+        vllm: ${{ fromJSON(needs.context.outputs.cpu_ut_versions) }}
+    uses: ./.github/workflows/_selected_tests.yaml
+    with:
+      vllm: ${{ matrix.vllm }}
+      ref: ${{ needs.mode.outputs.head_sha }}
+      base_ref: ${{ needs.mode.outputs.base_ref }}
+      base_sha: ${{ needs.select-tests.outputs.base_sha }}
+      test_groups: ${{ needs.select-tests.outputs.ut_test_groups }}
+      enable-coverage: false
+
+  prepare-csrc-cache:
+    # Needed exactly when run-selected-tests will run: the selection
+    # produced NPU groups and the mode is allowed to run them (e2e needs
+    # ready-precise; main2main always).
+    needs: [mode, context, select-tests]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.mode.outputs.proceed == 'true' &&
+        needs.select-tests.result == 'success' &&
+        needs.select-tests.outputs.has_tests == 'true' &&
+        (needs.mode.outputs.mode == 'main2main' ||
+         (needs.mode.outputs.mode == 'e2e' &&
+          needs.mode.outputs.has_main2main != 'true' &&
+          needs.mode.outputs.has_ready_precise == 'true'))
+      }}
+    uses: ./.github/workflows/_ensure_csrc_cache.yaml
+    with:
+      target_ids: ${{ needs.select-tests.outputs.csrc_cache_target_ids }}
+      source_ref: ${{ needs.mode.outputs.head_sha }}
+      base_ref: ${{ needs.mode.outputs.base_ref }}
+      base_sha: ${{ needs.select-tests.outputs.base_sha }}
+
+  run-selected-tests:
+    # e2e: the precise NPU suite under ready-precise (single vLLM ref,
+    # because the e2e mode passes has_main2main=false to the context).
+    # main2main: the full suite on BOTH refs. UT gating: a selection with
+    # no UT skips cpu-ut and still runs E2E; a UT selection runs only
+    # after cpu-ut succeeded or the tier was already validated by a green
+    # ci-basic; and the tier this run executed must have passed.
+    needs: [mode, context, pre-commit, select-tests, cpu-ut, prepare-csrc-cache]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.mode.outputs.proceed == 'true' &&
+        needs.context.result == 'success' &&
+        needs.select-tests.result == 'success' &&
+        needs.prepare-csrc-cache.result == 'success' &&
+        (
+          needs.select-tests.outputs.has_ut != 'true' ||
+          needs.cpu-ut.result == 'success' ||
+          (needs.mode.outputs.mode == 'e2e' && needs.mode.outputs.basic_missing == 'false')
+        ) &&
+        (
+          needs.mode.outputs.mode == 'main2main' ||
+          (needs.mode.outputs.mode == 'e2e' &&
+           needs.mode.outputs.has_main2main != 'true' &&
+           needs.mode.outputs.has_ready_precise == 'true' &&
+           (needs.mode.outputs.basic_missing == 'false' || needs.pre-commit.result == 'success'))
+        ) &&
+        needs.select-tests.outputs.has_tests == 'true'
+      }}
+    name: run-selected-tests (vllm@${{ matrix.vllm_version }})
+    strategy:
+      fail-fast: false
+      matrix:
+        vllm_version: ${{ fromJSON(needs.context.outputs.vllm_versions) }}
+    uses: ./.github/workflows/_selected_tests.yaml
+    with:
+      vllm: ${{ matrix.vllm_version }}
+      ref: ${{ needs.mode.outputs.head_sha }}
+      base_ref: ${{ needs.mode.outputs.base_ref }}
+      base_sha: ${{ needs.select-tests.outputs.base_sha }}
+      test_groups: ${{ needs.select-tests.outputs.test_groups }}
+
+  run-selected-tests-upstream:
+    needs: [mode, context, pre-commit, select-tests, cpu-ut, prepare-csrc-cache]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.mode.outputs.mode == 'e2e' &&
+        needs.mode.outputs.proceed == 'true' &&
+        needs.context.result == 'success' &&
+        needs.select-tests.result == 'success' &&
+        needs.prepare-csrc-cache.result == 'success' &&
+        (
+          needs.select-tests.outputs.has_ut != 'true' ||
+          needs.cpu-ut.result == 'success' ||
+          needs.mode.outputs.basic_missing == 'false'
+        ) &&
+        needs.mode.outputs.has_main2main != 'true' &&
+        needs.mode.outputs.has_ready_precise == 'true' &&
+        (needs.mode.outputs.basic_missing == 'false' || needs.pre-commit.result == 'success') &&
+        needs.select-tests.outputs.has_tests == 'true'
+      }}
+    name: run-selected-tests-upstream (vllm@${{ matrix.vllm_version }})
+    strategy:
+      matrix:
+        vllm_version:
+          - ${{ needs.context.outputs.vllm_ref }}
+    uses: ./.github/workflows/_selected_tests_upstream.yaml
+    with:
+      vllm: ${{ matrix.vllm_version }}
+      ref: ${{ needs.mode.outputs.head_sha }}
+      base_ref: ${{ needs.mode.outputs.base_ref }}
+      base_sha: ${{ needs.select-tests.outputs.base_sha }}
+      test_groups: ${{ needs.select-tests.outputs.test_groups }}
+      csrc_cache_image: ${{ fromJSON(needs.prepare-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
+      csrc_cache_key: ${{ fromJSON(needs.prepare-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
+
+  run-selected-tests-a5:
+    needs: [mode, context, select-a5]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.mode.outputs.mode == 'a5' &&
+        needs.mode.outputs.proceed == 'true' &&
+        needs.context.result == 'success' &&
+        needs.select-a5.result == 'success' &&
+        needs.select-a5.outputs.has_tests == 'true'
+      }}
+    name: run-selected-tests-a5 (vllm@${{ matrix.vllm_version }})
+    strategy:
+      matrix:
+        vllm_version:
+          - ${{ needs.context.outputs.vllm_ref }}
+    uses: ./.github/workflows/_selected_tests.yaml
+    with:
+      vllm: ${{ matrix.vllm_version }}
+      ref: ${{ needs.mode.outputs.head_sha }}
+      base_ref: ${{ needs.mode.outputs.base_ref }}
+      test_groups: ${{ needs.select-a5.outputs.test_groups }}
+
+  # ============ results ============
+
+  fan-out:
+    # e2e mode only: dispatch the A5 / main2main suites once the
+    # lightweight tier on this head SHA is validated (already green, or
+    # just re-run successfully). The dispatched runs re-check the labels
+    # and their own pending/dedup guards in the mode job.
+    name: dispatch A5 / main2main suites
+    needs: [mode, pre-commit, select-tests, cpu-ut]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.mode.outputs.mode == 'e2e' &&
+        needs.mode.outputs.proceed == 'true' &&
+        (needs.mode.outputs.has_ready_a5 == 'true' ||
+         needs.mode.outputs.has_main2main == 'true') &&
+        (
+          needs.mode.outputs.basic_missing == 'false' ||
+          (needs.pre-commit.result == 'success' &&
+           (needs.select-tests.outputs.has_ut != 'true' || needs.cpu-ut.result == 'success'))
+        )
+      }}
+    runs-on: linux-amd64-cpu-1-hk
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch the authorized suites
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          HAS_READY_A5: ${{ needs.mode.outputs.has_ready_a5 }}
+          HAS_MAIN2MAIN: ${{ needs.mode.outputs.has_main2main }}
+          PR_NUMBER: ${{ needs.mode.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.mode.outputs.head_sha }}
+          BASE_REF: ${{ needs.mode.outputs.base_ref }}
+          BASE_SHA: ${{ needs.mode.outputs.base_sha }}
+          ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
+          COMMENT_ID: ${{ github.event.client_payload.github.payload.comment.id }}
+        run: |
+          dispatch() {
+            local event="$1"
+            local payload
+            payload=$(PR="$PR_NUMBER" SHA="$HEAD_SHA" BASE="$BASE_REF" BASE_SHA="$BASE_SHA" ACTOR="$ACTOR" COMMENT="$COMMENT_ID" python3 -c "
+          import json, os
+          pr = int(os.environ['PR'])
+          print(json.dumps({
+              'event_type': os.environ['EVENT'],
+              'client_payload': {
+                  'github': {'payload': {
+                      'comment': {'id': int(os.environ['COMMENT']), 'body': '/ci run (suite fan-out)', 'html_url': '', 'user': {'login': os.environ['ACTOR']}},
+                      'issue': {'number': pr},
+                      'repository': {'full_name': os.environ['GITHUB_REPOSITORY']},
+                  }},
+                  'pull_request': {
+                      'number': pr, 'state': 'open', 'merged': False, 'title': '', 'body': '',
+                      'user': {'login': os.environ['ACTOR']},
+                      'head': {'sha': os.environ['SHA'], 'ref': ''},
+                      'base': {'ref': os.environ['BASE'], 'sha': os.environ['BASE_SHA']},
+                      'labels': [],
+                  },
+              },
+          }))
+          ")
+            local code
+            code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/dispatches" \
+              -d "$payload")
+            echo "$event dispatch: HTTP $code"
+            [ "$code" = "204" ]
+          }
+          if [ "$HAS_MAIN2MAIN" = "true" ]; then
+            EVENT=main2main-run-command dispatch main2main || exit 1
+          fi
+          if [ "$HAS_READY_A5" = "true" ]; then
+            EVENT=a5-run-command dispatch a5 || exit 1
+          fi
+
+  write-status:
+    # Producer of every suite status this workflow owns, branching on the
+    # mode:
+    # - basic: packages the verdict as the ci-gate-result artifact; the
+    #   gate bot publishes `ci-basic` from it (pull_request runs on fork
+    #   PRs receive no secrets, so this job cannot write the status).
+    # - e2e: writes `ci-e2e` (and `ci-basic` when it ran the tier); NOT
+    #   written when the run was refused, or under main2main (the
+    #   dual-vLLM suite supersedes the precise one - the gate then reports
+    #   the missing status with the add-a-label guidance), or unlabeled
+    #   (a later /ci run after the label lands is a fresh request, not an
+    #   already_failed refusal).
+    # - a5 / main2main: write their own final status (the mode job wrote
+    #   `pending` when the suite started).
+    name: write suite status
+    needs: [mode, context, lint-image, pre-commit, select-tests, select-a5, cpu-ut, run-selected-tests, run-selected-tests-upstream, run-selected-tests-a5]
+    if: ${{ !cancelled() && needs.mode.outputs.proceed == 'true' }}
+    runs-on: linux-amd64-cpu-1-hk
+    timeout-minutes: 5
+    outputs:
+      publish_basic: ${{ steps.verdict.outputs.publish_basic }}
+    steps:
+      - name: Compute the suite verdict
+        id: verdict
+        env:
+          MODE: ${{ needs.mode.outputs.mode }}
+          HEAD_SHA: ${{ needs.mode.outputs.head_sha }}
+          HAS_READY_PRECISE: ${{ needs.mode.outputs.has_ready_precise }}
+          HAS_MAIN2MAIN: ${{ needs.mode.outputs.has_main2main }}
+          BASIC_MISSING: ${{ needs.mode.outputs.basic_missing }}
+          CONTEXT_RESULT: ${{ needs.context.result }}
+          PRE_COMMIT_RESULT: ${{ needs.pre-commit.result }}
+          SELECT_RESULT: ${{ needs.select-tests.result }}
+          SELECT_A5_SKIPPED: ${{ needs.select-a5.result == 'skipped' }}
+          SELECT_A5_RESULT: ${{ needs.select-a5.result }}
+          HAS_TESTS_A5: ${{ needs.select-a5.outputs.has_tests }}
+          A5_RESULT: ${{ needs.run-selected-tests-a5.result }}
+          CPU_UT_RESULT: ${{ needs.cpu-ut.result }}
+          HAS_UT: ${{ needs.select-tests.outputs.has_ut }}
+          HAS_TESTS: ${{ needs.select-tests.outputs.has_tests }}
+          E2E_RESULT: ${{ needs.run-selected-tests.result }}
+          UPSTREAM_RESULT: ${{ needs.run-selected-tests-upstream.result }}
+          SELECTION_SOURCE: ${{ needs.select-tests.outputs.source }}
+          COVERAGE_CONFIG_ERRORS: ${{ needs.select-tests.outputs.coverage_config_errors }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          def env(name):
+              return os.environ.get(name, "")
+
+          outputs = {}
+          problems = []
+
+          def emit(key, value):
+              outputs[key] = value
+
+          mode = env("MODE")
+
+          if mode == "basic":
+              for name, result in (
+                  ("context", env("CONTEXT_RESULT")),
+                  ("pre-commit", env("PRE_COMMIT_RESULT")),
+                  ("select-tests", env("SELECT_RESULT")),
+              ):
+                  if result != "success":
+                      problems.append(f"{name} ended as '{result}'")
+              if env("HAS_UT") == "true" and env("CPU_UT_RESULT") not in ("success", "skipped"):
+                  problems.append(f"cpu-ut ended as '{env('CPU_UT_RESULT')}'")
+              coverage_errors = env("COVERAGE_CONFIG_ERRORS")
+              if coverage_errors:
+                  problems.append(coverage_errors.splitlines()[0])
+              emit("state", "failure" if problems else "success")
+              emit("reason", "; ".join(problems)[:3500])
+              emit("description", "; ".join(problems)[:120] if problems else "lint, selection and CPU UT passed")
+              emit("status_context", "ci-basic")
+              emit("publish_basic", "true")
+
+          elif mode == "e2e":
+              # 1. The lightweight tier, when this run executed it.
+              tier_ok = True
+              if env("BASIC_MISSING") == "true":
+                  for name, result in (
+                      ("pre-commit", env("PRE_COMMIT_RESULT")),
+                      ("select-tests", env("SELECT_RESULT")),
+                  ):
+                      if result != "success":
+                          tier_ok = False
+                          problems.append(f"{name} ended as '{result}'")
+                  if env("HAS_UT") == "true" and env("CPU_UT_RESULT") not in ("success", "skipped"):
+                      tier_ok = False
+                      problems.append(f"cpu-ut ended as '{env('CPU_UT_RESULT')}'")
+                  coverage_errors = env("COVERAGE_CONFIG_ERRORS")
+                  if coverage_errors:
+                      tier_ok = False
+                      problems.append(coverage_errors.splitlines()[0])
+              emit("tier_ran", "true" if env("BASIC_MISSING") == "true" else "false")
+              emit("tier_state", "success" if tier_ok else "failure")
+              emit("tier_reason", "; ".join(problems)[:3500] if not tier_ok else "")
+              emit("publish_basic", "false")
+
+              # 2. The precise suite, only under ready-precise and without
+              # main2main. Without the label ci-e2e is NOT written at all:
+              # the gate reports the missing status with the add-a-label
+              # guidance, and a later /ci run (after the label lands) is a
+              # fresh request, not an already_failed refusal.
+              precise_label = env("HAS_READY_PRECISE") == "true" and env("HAS_MAIN2MAIN") != "true"
+              if precise_label:
+                  has_tests = env("HAS_TESTS") == "true"
+                  if has_tests:
+                      for name in ("run-selected-tests", "run-selected-tests-upstream"):
+                          result = env(f"{name.upper().replace('-', '_')}_RESULT")
+                          if result != "success":
+                              problems.append(
+                                  f"The 'ready-precise' {name} ended as '{result}'"
+                                  " (also covers a timed-out or cancelled suite). Open the"
+                                  " failed job(s) above and fix the failing test(s) or the"
+                                  " code change that broke them."
+                              )
+                      emit("state", "failure" if problems else "success")
+                      emit("reason", "; ".join(problems)[:3500])
+                      emit("description", "precise NPU E2E passed" if not problems else problems[0])
+                  else:
+                      emit("state", "success")
+                      emit("reason", "")
+                      emit("description", "no NPU E2E required for this PR")
+              else:
+                  emit("state", "")
+                  emit("reason", "")
+                  emit("description", "")
+
+          elif mode == "a5":
+              emit("publish_basic", "false")
+              if env("SELECT_A5_SKIPPED") == "true":
+                  emit("state", "success")
+                  emit("reason", "")
+                  emit("description", "A5 suite not needed: the diff touches no A5-relevant path")
+              elif env("HAS_TESTS_A5") != "true":
+                  emit("state", "failure")
+                  emit("reason", "the A5 selection produced no tests")
+                  emit("description", "the A5 selection produced no tests")
+              elif env("A5_RESULT") != "success":
+                  reason = (
+                      "The A5 test suite ended as '"
+                      + env("A5_RESULT")
+                      + "', expected 'success'. Open the run-selected-tests-a5 job above for details."
+                  )
+                  emit("state", "failure")
+                  emit("reason", reason)
+                  emit("description", reason[:120])
+              else:
+                  emit("state", "success")
+                  emit("reason", "")
+                  emit("description", "A5 suite passed")
+
+          else:  # main2main
+              emit("publish_basic", "false")
+              if env("SELECT_RESULT") != "success":
+                  problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
+              if env("COVERAGE_CONFIG_ERRORS"):
+                  problems.append(env("COVERAGE_CONFIG_ERRORS").splitlines()[0])
+              if env("HAS_UT") == "true" and env("CPU_UT_RESULT") != "success":
+                  problems.append(f"cpu-ut ended as '{env('CPU_UT_RESULT')}'")
+              if env("HAS_TESTS") == "true" and env("E2E_RESULT") != "success":
+                  problems.append(
+                      "The 'main2main' dual-version E2E suite ended as '"
+                      + env("E2E_RESULT")
+                      + "', expected 'success'. Open the run-selected-tests matrix above (one per vLLM version) and fix the failing test(s)."
+                  )
+              if env("HAS_TESTS") != "true" and not problems:
+                  problems.append("the 'all' selection produced no tests; the dual-vLLM suite cannot pass without running anything")
+              emit("state", "failure" if problems else "success")
+              emit("reason", "; ".join(problems)[:3500])
+              emit("description", "; ".join(problems)[:120] if problems else "dual-vLLM suite passed")
+              emit("status_context", "ci-e2e-main2main")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for key, value in outputs.items():
+                  output.write(f"{key}={value}\n")
+          print(json.dumps(outputs, indent=2))
+          PY
+
+      - name: Package the suite result for the gate bot
+        if: ${{ always() && steps.verdict.outputs.state != '' }}
+        env:
+          STATUS_CONTEXT: ${{ steps.verdict.outputs.status_context }}
+          STATE: ${{ steps.verdict.outputs.state }}
+          REASON: ${{ steps.verdict.outputs.reason }}
+          PR_NUMBER: ${{ needs.mode.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.mode.outputs.head_sha }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/ci-gate-result"
+          python3 - <<'PY'
+          import json
+          import os
+
+          result = {
+              "status_context": os.environ["STATUS_CONTEXT"],
+              "conclusion": os.environ["STATE"],
+              "reason": os.environ["REASON"],
+              "pr": int(os.environ["PR_NUMBER"]),
+              "head_sha": os.environ["HEAD_SHA"],
+          }
+          path = os.path.join(os.environ["RUNNER_TEMP"], "ci-gate-result", "ci-gate-result.json")
+          with open(path, "w") as handle:
+              json.dump(result, handle)
+          PY
+
+      - name: Upload the suite result
+        if: ${{ always() && steps.verdict.outputs.state != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-gate-result-${{ github.run_id }}
+          retention-days: 7
+          if-no-files-found: error
+          path: ${{ runner.temp }}/ci-gate-result/ci-gate-result.json
+
+      - name: Publish the dispatch-mode suite statuses
+        # Dispatch runs execute in the base repository context with
+        # secrets available, so they write their own final statuses here
+        # (the mode job wrote `pending` when the suite started). The
+        # basic mode's ci-basic is published by the gate bot from the
+        # artifact above - see the publish step in bot_ci_gate_status.yaml.
+        if: >-
+          ${{ always() && needs.mode.outputs.mode != 'basic' && steps.verdict.outputs.state != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          STATUS_CONTEXT: ${{ steps.verdict.outputs.status_context }}
+          STATE: ${{ steps.verdict.outputs.state }}
+          DESCRIPTION: ${{ steps.verdict.outputs.description }}
+          SHA: ${{ needs.mode.outputs.head_sha }}
+        run: |
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/statuses/$SHA" \
+            -d "$(CONTEXT="$STATUS_CONTEXT" STATE="$STATE" DESCRIPTION="$DESCRIPTION" python3 -c "
+          import json, os
+          print(json.dumps({
+              'state': os.environ['STATE'],
+              'context': os.environ['CONTEXT'],
+              'description': os.environ['DESCRIPTION'][:120],
+              'target_url': os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'],
+          }))
+          ")")
+          echo "$STATUS_CONTEXT -> $STATE (HTTP $CODE)"
+          [ "$CODE" = "201" ] || { echo "::error::Writing the $STATUS_CONTEXT status failed (HTTP $CODE)."; exit 1; }
+
+      - name: Publish the tier ci-basic status (e2e mode)
+        if: >-
+          ${{ always() && needs.mode.outputs.mode == 'e2e' && steps.verdict.outputs.tier_ran == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          TIER_STATE: ${{ steps.verdict.outputs.tier_state }}
+          TIER_REASON: ${{ steps.verdict.outputs.tier_reason }}
+          SHA: ${{ needs.mode.outputs.head_sha }}
+        run: |
+          DESCRIPTION=$(python3 -c "import os; print((os.environ['TIER_REASON'] or 'lightweight tier passed')[:120])")
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/statuses/$SHA" \
+            -d "$(TSTATE="$TIER_STATE" TDESC="$DESCRIPTION" python3 -c "
+          import json, os
+          print(json.dumps({
+              'state': os.environ['TSTATE'],
+              'context': 'ci-basic',
+              'description': os.environ['TDESC'],
+              'target_url': os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'],
+          }))
+          ")")
+          echo "ci-basic -> $TIER_STATE (HTTP $CODE)"
+          [ "$CODE" = "201" ] || { echo "::error::Writing the ci-basic status failed (HTTP $CODE)."; exit 1; }
+
+      - name: Write PR context for the coverage-comment bot
+        if: ${{ !cancelled() && needs.context.outputs.src == 'true' }}
+        run: |
+          mkdir -p ./pr-context
+          printf '{"pr_number": %s, "head_sha": "%s"}\n' \
+            "${{ needs.mode.outputs.pr_number }}" \
+            "${{ needs.mode.outputs.head_sha }}" \
+            > ./pr-context/pr_context.json
+
+      - name: Upload PR context for the coverage-comment bot
+        if: ${{ !cancelled() && needs.context.outputs.src == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-context
+          path: ./pr-context/pr_context.json
+          if-no-files-found: error
+          retention-days: 14

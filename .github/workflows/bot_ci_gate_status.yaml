@@ -26,8 +26,8 @@ name: CI Gate Status
 # the gate report comment updated in place.
 #
 # Triggers:
-# - completed runs of the split PR CI workflows (a suite finished -> the
-#   gate re-judges; a still-pending sibling keeps the gate `pending`);
+# - completed runs of the PR CI workflow (a suite finished -> the gate
+#   re-judges; a still-pending sibling keeps the gate `pending`);
 # - completed runs of the CI Gate Review Signal relay (a review was
 #   submitted or dismissed -> approvals changed);
 # - the `ci-gate-evaluate` repository dispatch (/ci skip, /ci skip
@@ -40,11 +40,8 @@ name: CI Gate Status
 on:
   workflow_run:
     workflows:
-      - "PR CI Basic"
-      - "PR CI E2E"
-      - "PR CI A5"
-      - "PR CI Main2Main"
-      - "CI Gate Review Signal"
+      - "PR CI" # pr_test.yaml on main: basic/e2e/a5/main2main, one file
+      - "CI Gate Review Signal" # pr_refresh_ci_gate.yaml, the review relay
     types:
       - completed
   repository_dispatch:
@@ -158,16 +155,18 @@ jobs:
             echo "base_ref=$(printf '%s' "$PR_DATA" | jq -r '.base.ref // empty')" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Publish ci-basic for a completed PR CI Basic run
-        # pr_basic.yaml runs on pull_request events, where fork PRs get no
-        # secrets, so it packages its verdict as the ci-gate-result
-        # artifact and THIS trusted base-context job publishes the
-        # ci-basic commit status from it (the dispatch-driven suites
-        # write their own statuses directly). Retried briefly: an
-        # artifact may lag the run's completion by a few seconds.
+      - name: Publish ci-basic for a completed basic-mode run
+        # The basic mode of pr_test.yaml runs on pull_request events,
+        # where fork PRs get no secrets, so it packages its verdict as
+        # the ci-gate-result artifact and THIS trusted base-context job
+        # publishes the ci-basic commit status from it (the
+        # dispatch-driven modes write their own statuses directly).
+        # Retried briefly: an artifact may lag the run's completion by a
+        # few seconds.
         if: >-
           ${{ github.event_name == 'workflow_run' &&
-              steps.inputs.outputs.wr_path == '.github/workflows/pr_basic.yaml' }}
+              github.event.workflow_run.event == 'pull_request' &&
+              steps.inputs.outputs.wr_path == '.github/workflows/pr_test.yaml' }}
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
           RUN_ID: ${{ steps.inputs.outputs.wr_run_id }}
@@ -204,7 +203,7 @@ jobs:
                   break
               time.sleep(5)
           if artifact is None:
-              print("::warning::no ci-gate-result artifact on the PR CI Basic run; ci-basic not published.")
+              print("::warning::no ci-gate-result artifact on the basic-mode run; ci-basic not published.")
               raise SystemExit(1)
 
           request = urllib.request.Request(

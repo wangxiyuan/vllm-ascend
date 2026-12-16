@@ -17,8 +17,8 @@
 
 name: PR CI Context
 
-# Shared context job for the split PR CI workflows (pr_basic.yaml,
-# pr_ci_e2e.yaml, pr_ci_main2main.yaml): PR title validation, the path
+# Shared context job for the PR CI workflow (pr_test.yaml, which serves
+# the basic/e2e/a5/main2main modes from one file): PR title validation, the path
 # category filters that drive test selection and the gate, and the
 # verified vLLM refs for the branch. Extracted from pr_test.yaml's
 # pre-commit job so the split workflows cannot drift apart; the path
@@ -232,11 +232,8 @@ jobs:
             # WAIVABLE_GITHUB_PATHS list in revert_waiver.py, which is what
             # keeps config-only revert PRs on skip_ci.
             ci_pipeline_logic:
-              # The split PR CI workflows and their helpers.
-              - '.github/workflows/pr_basic.yaml'
-              - '.github/workflows/pr_ci_e2e.yaml'
-              - '.github/workflows/pr_ci_a5.yaml'
-              - '.github/workflows/pr_ci_main2main.yaml'
+              # The PR CI workflow and its helpers.
+              - '.github/workflows/pr_test.yaml'
               - '.github/workflows/bot_ci_gate_status.yaml'
               - '.github/workflows/_pr_context.yaml'
               - '.github/workflows/_select_tests_ci.yaml'

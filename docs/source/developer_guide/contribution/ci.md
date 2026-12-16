@@ -4,15 +4,17 @@ This page explains what runs on a pull request, how to read the results, and wha
 
 ## What runs on a pull request
 
-Pull request CI is split into small workflows, each writing its own commit status on the PR head SHA. The required `ci-gate` status is then computed by aggregating them.
+One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml) (`PR CI`), serves four modes; the trigger picks the mode and every mode writes its OWN commit status on the PR head SHA. The required `ci-gate` status is then computed by aggregating them.
 
-| Workflow | When it runs | What it does | Status |
+| Mode | When it runs | What it does | Status |
 | --- | --- | --- | --- |
-| [`pr_basic.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_basic.yaml) | PR opened or reopened | The lightweight tier: PR title check, secret scan, lint hooks and mypy (`pre-commit`), the coverage recommendation, test selection, and the selected unit tests on CPU (`cpu-ut`). | `ci-basic` |
-| [`pr_ci_e2e.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_ci_e2e.yaml) | `/ci run` | Runs whatever the PR's current labels authorize: the lightweight tier if `ci-basic` is not already green on this commit, plus the precise NPU E2E with `ready-precise`. Dispatches the A5 and main2main suites when those labels are present. | `ci-e2e` |
-| [`pr_ci_a5.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_ci_a5.yaml) | `/ci run` with `ready-a5` | The curated A5 tests, independently of the precise suite. | `ci-e2e-a5` |
-| [`pr_ci_main2main.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_ci_main2main.yaml) | `/ci run` with `main2main` | The full suite on both the verified vLLM main commit and the matched release tag. | `ci-e2e-main2main` |
-| [`bot_ci_gate_status.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/bot_ci_gate_status.yaml) | After each of the above, after a review, and after `/ci skip` or `/ci ignore-owner` | Aggregates the suite statuses, the CODEOWNERS approvals, the revert waiver and the `nightly-failure` label into the required `ci-gate` status, and keeps the gate report comment updated. | `ci-gate` |
+| `basic` | PR opened or reopened | The lightweight tier: PR title check, secret scan, lint hooks and mypy (`pre-commit`), the coverage recommendation, test selection, and the selected unit tests on CPU (`cpu-ut`). | `ci-basic` |
+| `e2e` | `/ci run` | Runs whatever the PR's current labels authorize: the lightweight tier if `ci-basic` is not already green on this commit, plus the precise NPU E2E with `ready-precise`. Dispatches the `a5` and `main2main` modes when those labels are present. | `ci-e2e` |
+| `a5` | `/ci run` with `ready-a5` | The curated A5 tests, independently of the precise suite. | `ci-e2e-a5` |
+| `main2main` | `/ci run` with `main2main` | The full suite on both the verified vLLM main commit and the matched release tag. | `ci-e2e-main2main` |
+| gate bot | After a `PR CI` run, after a review, and after `/ci skip` or `/ci ignore-owner` | [`bot_ci_gate_status.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/bot_ci_gate_status.yaml) aggregates the suite statuses, the CODEOWNERS approvals, the revert waiver and the `nightly-failure` label into the required `ci-gate` status, and keeps the gate report comment updated. | `ci-gate` |
+
+Modes run in isolated concurrency groups, so an A5 dispatch never cancels a precise run in flight; the per-suite statuses are what prevents one suite's result from being overwritten by another's.
 
 The last row matters most for you. `ci-gate` is the status that blocks or allows the merge, and it fails when a required suite failed or when something is still missing, such as a test label or an owner approval.
 
@@ -20,7 +22,7 @@ The repository does not run the full test suite on every pull request. The NPU r
 
 ## Triggers and labels
 
-The lightweight tier runs when a pull request is opened or reopened. A push does not start anything, because an intermediate commit would otherwise occupy the NPU runners: the new commit simply has no `ci-gate` status yet, so the pull request stays blocked until someone comments `/ci run`, which tests the latest commit for the scopes its current labels authorize.
+The lightweight tier (`basic` mode) runs when a pull request is opened or reopened. A push does not start anything, because an intermediate commit would otherwise occupy the NPU runners: the new commit simply has no `ci-gate` status yet, so the pull request stays blocked until someone comments `/ci run` (or the pull request is reopened), which tests the latest commit for the scopes its current labels authorize.
 
 Labels authorize scopes but never trigger runs by themselves: after a maintainer adds `ready-precise`, `ready-a5` or `main2main`, someone comments `/ci run` to execute the newly authorized suite. Adding any other label starts nothing.
 
@@ -30,8 +32,8 @@ Which suites `/ci run` executes is decided by the labels and by the changed path
 | --- | --- |
 | no run-enabling label | The lightweight tier only (skipped when `ci-basic` is already green on this commit). Source changes are reported by the gate as "needs `ready-precise`". |
 | `ready-precise` | The lightweight tier plus the tests that cover the changed lines and every test file the pull request adds or changes. |
-| `ready-a5` | Additionally dispatches the curated A5 suite. On its own it does not start the recommended E2E suite. |
-| `main2main` | The full suite, once against the verified vLLM main commit and once against the matched release tag, instead of the precise suite. |
+| `ready-a5` | Additionally dispatches the `a5` mode (curated A5 suite). On its own it does not start the recommended E2E suite. |
+| `main2main` | Dispatches the `main2main` mode instead of the precise suite: the full suite, once against the verified vLLM main commit and once against the matched release tag. |
 | A change that only touches the test selection or execution pipeline logic, for example `select_tests.py` | The smoke pair from `curated_tests.smoke`: one unit test and one E2E test, proving the machinery end to end. The E2E part still waits for a label. |
 | A change that touches both the pipeline and source files, for example `requirements.txt` | The recommendation, with the CPU unit tests forced in as a fallback so the dependency change cannot merge with zero tests run. |
 
@@ -44,7 +46,7 @@ A pull request that changes source code cannot merge until a `/ci run` with `rea
 - `tests/e2e/pull_request/`
 - `tools/` and `.github/workflows/scripts/test_selector.py`
 
-A pull request whose only source change is under `tests/ut/` does not need a label: it cannot change NPU behavior, so the gate passes once the lightweight tier has passed (the changed test files are selected automatically). This also means it can merge from `pr_basic.yaml` alone, without any `/ci run`.
+A pull request whose only source change is under `tests/ut/` does not need a label: it cannot change NPU behavior, so the gate passes once the lightweight tier has passed (the changed test files are selected automatically). This also means it can merge from the `basic` mode alone, without any `/ci run`.
 
 Markdown files are excluded, and so are two files that cannot change runtime behavior: the comment catalog in `vllm_ascend/patch/__init__.py` and `tools/collect_contributors.py`.
 

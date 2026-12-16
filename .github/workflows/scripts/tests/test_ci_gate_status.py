@@ -312,7 +312,9 @@ class TestVerifyWaiver:
 
 
 class TestSuiteResultsAttachment:
-    """Reasons come from each suite's artifact; facts follow the priority."""
+    """Reasons map by the artifact's status_context; the newest run with a
+    context artifact holds the authoritative path facts (one workflow
+    file serves all four modes, runs arrive newest first)."""
 
     def _fake_reader(self, results: dict[int, dict], facts: dict[int, dict]):
         def fake_read(repo, run_id, name, token, *, exact=False):
@@ -324,27 +326,31 @@ class TestSuiteResultsAttachment:
 
         return fake_read
 
-    def test_reasons_attach_and_facts_follow_priority(self, monkeypatch):
-        results = {11: {"reason": "lint red"}, 22: {"reason": "e2e red"}}
-        facts = {11: {"non_ut_src": "stale"}, 22: source_facts()}
+    def test_reasons_map_by_status_context(self, monkeypatch):
+        results = {
+            11: {"status_context": "ci-basic", "reason": "lint red"},
+            22: {"status_context": "ci-e2e", "reason": "e2e red"},
+        }
+        facts = {11: {"non_ut_src": "false"}, 22: source_facts()}
         monkeypatch.setattr(cgs, "read_artifact_json", self._fake_reader(results, facts))
         suites = {"ci-basic": suite("failure"), "ci-e2e": suite("failure")}
-        run_ids = {"ci-basic": 11, "ci-e2e": 22}
+        run_ids = [22, 11]  # newest first
         resolved = cgs.attach_suite_results("o/r", suites, run_ids, "t")
         assert suites["ci-basic"].reason == "lint red"
         assert suites["ci-e2e"].reason == "e2e red"
+        # The newest run carrying context facts (22) wins.
         assert resolved == facts[22]
 
-    def test_facts_fall_back_to_the_basic_run(self, monkeypatch):
+    def test_facts_fall_back_to_the_oldest_run(self, monkeypatch):
         facts = {11: {"non_ut_src": "false"}}
         monkeypatch.setattr(cgs, "read_artifact_json", self._fake_reader({}, facts))
-        resolved = cgs.attach_suite_results("o/r", {}, {"ci-basic": 11}, "t")
+        resolved = cgs.attach_suite_results("o/r", {}, [11], "t")
         assert resolved == facts[11]
 
     def test_missing_artifacts_leave_reasons_empty(self, monkeypatch):
         monkeypatch.setattr(cgs, "read_artifact_json", self._fake_reader({}, {}))
         suites = {"ci-e2e": suite("failure")}
-        resolved = cgs.attach_suite_results("o/r", suites, {"ci-e2e": 5}, "t")
+        resolved = cgs.attach_suite_results("o/r", suites, [5], "t")
         assert suites["ci-e2e"].reason == ""
         assert resolved is None
 

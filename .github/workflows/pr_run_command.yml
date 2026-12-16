@@ -18,18 +18,19 @@
 name: Handle /run Command
 
 # LEGACY SHIM (RFC #26486 phase 4 transition). On branches that carry the
-# split PR CI workflows, `/run` and `/ci run` are executed by
-# pr_ci_e2e.yaml directly - no label, no event re-emission. This handler
+# merged PR CI workflow, `/run` and `/ci run` are executed by the new
+# pr_test.yaml directly - no label, no event re-emission. This handler
 # remains ONLY for the frozen release branches whose own pr_test.yaml
 # still subscribes to `pull_request: labeled` and needs the `ci-run`
 # label re-armed to start a run.
 #
 # Every `run-command` repository dispatch reaches BOTH handlers (both
 # listen on the default branch), so ownership is decided by the BASE
-# BRANCH's files: if the base carries pr_ci_e2e.yaml, the new flow owns
-# the request and this shim exits silently; if it carries pr_test.yaml,
-# this shim serves it and pr_ci_e2e exits. A base with neither file gets
-# an explicit "not covered" reply.
+# BRANCH's files: if the base carries _pr_context.yaml (the marker only
+# the new flow ships), the new flow owns the request and this shim exits
+# silently; if it carries only the frozen pr_test.yaml, this shim serves
+# it and the new workflow exits. A base with neither file gets an
+# explicit "not covered" reply.
 #
 # Removal plan: once the release branches carry the split workflows (or
 # are retired), delete this file together with the `ci-run` label
@@ -147,15 +148,15 @@ jobs:
 
           NEW_FLOW=$(curl -s -o /dev/null -w "%{http_code}" \
             -H "Authorization: Bearer $GITHUB_TOKEN" \
-            "https://api.github.com/repos/${{ github.repository }}/contents/.github/workflows/pr_ci_e2e.yaml?ref=$PR_BASE")
+            "https://api.github.com/repos/${{ github.repository }}/contents/.github/workflows/_pr_context.yaml?ref=$PR_BASE")
           OLD_FLOW=$(curl -s -o /dev/null -w "%{http_code}" \
             -H "Authorization: Bearer $GITHUB_TOKEN" \
             "https://api.github.com/repos/${{ github.repository }}/contents/.github/workflows/pr_test.yaml?ref=$PR_BASE")
           if [ "$NEW_FLOW" = "200" ]; then
-            # The split PR CI workflows own this base branch; pr_ci_e2e is
+            # The merged PR CI workflow owns this base branch and is
             # handling the same dispatch right now. Exit without a comment
             # so the PR does not get two bot replies.
-            echo "::notice::Base branch $PR_BASE uses the split PR CI flow; pr_ci_e2e owns this /run."
+            echo "::notice::Base branch $PR_BASE uses the merged PR CI flow; pr_test.yaml owns this /run."
             exit 0
           fi
           if [ "$OLD_FLOW" != "200" ]; then

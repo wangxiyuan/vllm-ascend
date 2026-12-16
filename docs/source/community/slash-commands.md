@@ -290,7 +290,7 @@ Only merged PRs can be reverted. If the revert encounters merge conflicts (e.g. 
 
 ### /ci run
 
-Test the **latest** commit of this PR with the split PR CI workflows. Pushing new
+Test the **latest** commit of this PR with the `PR CI` workflow. Pushing new
 commits does not start CI on its own (the commit then has no `ci-gate` status and the
 PR stays blocked), so use `/ci run` when the PR is ready.
 
@@ -298,15 +298,15 @@ Unlike `/ci rerun`, which only retries jobs that already failed inside an existi
 `/ci run` starts a fresh suite run against the current head commit. The suite scope
 follows the labels the PR currently carries: without any of them only the lightweight
 tier (`pre-commit` + `cpu-ut`, skipped when `ci-basic` is already green on this commit)
-runs; `ready-precise` adds the precise NPU E2E; `ready-a5` additionally dispatches the
-A5 suite; `main2main` dispatches the full dual-vLLM suite instead of the precise one.
-Each suite writes its own commit status, and the `ci-gate` bot aggregates them.
+runs; `ready-precise` adds the precise NPU E2E; `ready-a5` additionally dispatches the A5 suite;
+`main2main` dispatches the full dual-vLLM suite instead of the precise one. Each mode writes
+its own commit status, and the `ci-gate` bot aggregates them.
 
 `/ci run` refuses to double-start work for a commit, judged from the commit statuses
 and in-flight runs on the head commit:
 
-- If any PR CI suite run for the head commit is queued or in progress (or a required
-  status is pending), `/ci run` is a no-op.
+- If a PR CI run for the head commit is queued or in progress (or a required status is
+  pending), `/ci run` is a no-op.
 - If every suite authorized by the PR's **current** labels already **passed**, `/ci run`
   refuses — the commit is verified for that scope, so push a new commit if the code
   changed, or ask for a wider label (`ready-precise` / `ready-a5` / `main2main`) and
@@ -410,7 +410,7 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 
 | Cancelled | Not cancelled |
 |---|---|
-| `pr_basic.yaml` / `pr_ci_e2e.yaml` / `pr_ci_a5.yaml` / `pr_ci_main2main.yaml` — automatic and `/ci run`-triggered PR CI | `/ci e2e` command runs |
+| `pr_test.yaml` (`PR CI`) — the basic mode and the `/ci run`-triggered suites | `/ci e2e` command runs |
 | `schedule_doc_getting_started_test.yaml` | `/ci rerun` command runs |
 | `schedule_doc_linkcheck.yaml` | `/ci nightly` / `/ci weekly` command runs |
 | `schedule_image_build_and_push.yaml` (if labeled) | Downstream nightly/weekly test workflows |

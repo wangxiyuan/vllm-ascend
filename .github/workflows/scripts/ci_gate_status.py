@@ -20,12 +20,12 @@ This script is the single writer of the required ``ci-gate`` commit status
 (replacing the ``ci-gate`` check-run that pr_test.yaml's gate job used to
 produce). It aggregates live state on the PR head SHA:
 
-- the four suite statuses written by the split PR CI workflows:
-  ``ci-basic`` (pr_basic.yaml), ``ci-e2e`` (pr_ci_e2e.yaml),
-  ``ci-e2e-a5`` (pr_ci_a5.yaml) and ``ci-e2e-main2main``
-  (pr_ci_main2main.yaml);
-- per-suite failure reasons from each workflow's ``ci-gate-result-*``
-  artifact (the same JSON contract the old comment bot consumed);
+- the four suite statuses written by the PR CI workflow (one file,
+  four modes): ``ci-basic`` (the basic tier), ``ci-e2e`` (precise),
+  ``ci-e2e-a5`` and ``ci-e2e-main2main``;
+- per-suite failure reasons from each run's ``ci-gate-result-*``
+  artifact (the same JSON contract the old comment bot consumed; the
+  artifact's ``status_context`` field maps it to its suite);
 - the CODEOWNERS approval and coverage-health verdicts (codeowner_gate.py,
   run from the base-branch checkout the caller prepared);
 - the revert CI waiver eligibility (revert_waiver.py building blocks,
@@ -87,17 +87,11 @@ from ci_gate import NIGHTLY_FAILURE_REASON
 
 API_ROOT = "https://api.github.com"
 GATE_CONTEXT = "ci-gate"
-SUITE_PATHS = {
-    "ci-basic": ".github/workflows/pr_basic.yaml",
-    "ci-e2e": ".github/workflows/pr_ci_e2e.yaml",
-    "ci-e2e-a5": ".github/workflows/pr_ci_a5.yaml",
-    "ci-e2e-main2main": ".github/workflows/pr_ci_main2main.yaml",
-}
-# The context-facts artifact to prefer, most significant suite first: every
-# /ci run re-selects in pr_ci_e2e, so its snapshot is the freshest view of
-# the PR's path categories.
-FACTS_PRIORITY = ("ci-e2e", "ci-e2e-main2main", "ci-e2e-a5", "ci-basic")
+# ONE workflow serves all four modes (basic/e2e/a5/main2main); which
+# suite a run produced is told by the status it wrote, not by the file.
+SUITE_PATH = ".github/workflows/pr_test.yaml"
 SUITE_ORDER = ("ci-basic", "ci-e2e", "ci-e2e-a5", "ci-e2e-main2main")
+SUITE_CONTEXTS = frozenset(SUITE_ORDER)
 CONTEXT_ARTIFACT = "ci-gate-context"
 RESULT_ARTIFACT_PREFIX = "ci-gate-result-"
 RETRY_DELAY_SECONDS = 2
@@ -167,7 +161,7 @@ def required_suites(labels: set[str], context_facts: dict | None) -> list[str]:
 
 def gate_owns_pr(suites: dict[str, SuiteInput], labels: set[str]) -> bool:
     """Whether the commit-status gate owns this PR's merge decision (see module docstring)."""
-    return any(context in suites for context in SUITE_PATHS) or "skip_ci" in labels
+    return any(context in suites for context in SUITE_ORDER) or "skip_ci" in labels
 
 
 def suite_reason(context: str, suite: SuiteInput) -> str:
@@ -309,24 +303,29 @@ def get_suite_statuses(repo: str, sha: str, token: str) -> dict[str, SuiteInput]
     suites: dict[str, SuiteInput] = {}
     for status in statuses or []:
         context = status.get("context", "")
-        if context in SUITE_PATHS and context not in suites:
+        if context in SUITE_CONTEXTS and context not in suites:
             suites[context] = SuiteInput(state=status.get("state", ""))
     return suites
 
 
-def find_suite_runs(repo: str, sha: str, token: str) -> dict[str, int]:
-    """The newest workflow run per PR CI workflow on this SHA."""
+def find_suite_runs(repo: str, sha: str, token: str) -> list[int]:
+    """The PR CI workflow runs on this SHA, newest first.
+
+    One workflow file serves all four modes, so a run is identified by
+    the status context its artifacts carry (``status_context`` field),
+    not by its path. The newest-first order is what makes the newest
+    selection facts win in :func:`attach_suite_results`.
+    """
     runs = with_retry(
         lambda: gh_request(f"{API_ROOT}/repos/{repo}/actions/runs?head_sha={sha}&per_page=100", token),
         fail_open=False,
         what="workflow runs",
     )
-    newest: dict[str, int] = {}
+    run_ids: list[int] = []
     for run in runs.get("workflow_runs", []):
-        for context, path in SUITE_PATHS.items():
-            if run.get("path") == path and context not in newest:
-                newest[context] = run["id"]
-    return newest
+        if run.get("path") == SUITE_PATH and run.get("event") in ("pull_request", "repository_dispatch"):
+            run_ids.append(run["id"])
+    return run_ids
 
 
 def download_artifact_zip(repo: str, artifact_id: int, token: str) -> bytes:
@@ -367,32 +366,30 @@ def read_artifact_json(repo: str, run_id: int, name: str, token: str, *, exact: 
 def attach_suite_results(
     repo: str,
     suites: dict[str, SuiteInput],
-    run_ids: dict[str, int],
+    run_ids: list[int],
     token: str,
 ) -> dict | None:
     """Fill each suite's packaged reason; return the newest context facts.
 
-    Each PR CI workflow uploads ``ci-gate-result-<run_id>`` (the old
-    comment-bot contract, plus a ``status_context`` field) and its
-    selection job uploads ``ci-gate-context`` with the path categories the
-    verdict needs. Facts follow FACTS_PRIORITY because every ``/ci run``
-    re-selects in pr_ci_e2e, making that snapshot the authoritative view.
+    Every PR CI run uploads ``ci-gate-result-<run_id>`` (the old
+    comment-bot contract, plus a ``status_context`` field that maps the
+    artifact to its suite) and the selection jobs upload
+    ``ci-gate-context`` with the path categories the verdict needs. Runs
+    arrive newest first and every ``/ci run`` re-selects, so the newest
+    run carrying a context artifact holds the authoritative facts. Every
+    run must still be scanned for reasons, so the loop never exits early.
     """
-    facts_by_suite: dict[str, dict] = {}
-    for context in SUITE_ORDER:
-        run_id = run_ids.get(context)
-        if run_id is None:
-            continue
+    newest_facts: dict | None = None
+    for run_id in run_ids:
         result = read_artifact_json(repo, run_id, RESULT_ARTIFACT_PREFIX, token)
+        context = (result or {}).get("status_context")
         if result and context in suites and not suites[context].reason:
             suites[context].reason = (result.get("reason") or "").strip()
-        facts = read_artifact_json(repo, run_id, CONTEXT_ARTIFACT, token, exact=True)
-        if facts:
-            facts_by_suite[context] = facts
-    for context in FACTS_PRIORITY:
-        if context in facts_by_suite:
-            return facts_by_suite[context]
-    return None
+        if newest_facts is None:
+            facts = read_artifact_json(repo, run_id, CONTEXT_ARTIFACT, token, exact=True)
+            if facts:
+                newest_facts = facts
+    return newest_facts
 
 
 def resolve_pull(repo: str, token: str, sha: str, head_branch: str) -> dict | None:

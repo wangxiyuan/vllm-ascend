@@ -17,9 +17,9 @@
 
 name: PR CI Select Tests
 
-# The single producer of test_groups / base_sha / has_tests for the split
-# PR CI workflows, extracted verbatim from pr_test.yaml's select-tests job
-# (needs.pre-commit.outputs.* became inputs.*). The caller passes the
+# The single producer of test_groups / base_sha / has_tests for the PR CI
+# workflow (pr_test.yaml, one file serving the basic/e2e/main2main modes
+# through workflow_call inputs). The caller passes the
 # path-filter categories from _pr_context.yaml and the PR label facts;
 # this workflow decides the mode, scopes the selection, and uploads the
 # ci-gate-context artifact ci_gate_status.py reads for the required-suite
@@ -32,9 +32,9 @@ name: PR CI Select Tests
 #   all         - main2main.
 #   none        - the diff recommends no tests and ut_relevant is not set.
 #
-# Callers must NOT pass has_main2main=true to this workflow for the
-# precise lane: the main2main suite lives in pr_ci_main2main.yaml, which
-# is the only caller allowed to set it.
+# Only the main2main mode may pass has_main2main=true: the e2e mode
+# supersedes the precise suite under the main2main label and must keep
+# the flag false so it stays on the recommendation path.
 
 on:
   workflow_call:

@@ -82,6 +82,8 @@ def _make_pr(labels: list[str], number: int = 42) -> dict[str, Any]:
             False,
         ),
         ("/ci ignore-owner clear", "ignore-owner-clear-command", "", False),
+        ("/ci skip", "skip-ci-command", "", False),
+        ("/ci skip revoke", "skip-ci-revoke-command", "", False),
         ("/image build a2", "image-build-command", "a2", False),
         ("/image nightly", "image-nightly-command", "", False),
         ("/review", "review-command", "", False),
@@ -173,6 +175,12 @@ def test_parse_domain_syntax_errors(body: str) -> None:
         ("/review stop", ["ai-review"], True),
         ("/ai-review", [], False),
         ("/ai-review-clean", [], False),
+        # /ci skip grants the waiver and needs the label; /ci skip revoke
+        # must stay usable after the label is removed.
+        ("/ci skip", [], False),
+        ("/ci skip", ["skip_ci"], True),
+        ("/ci skip revoke", [], True),
+        ("/ci skip revoke", ["skip_ci"], True),
     ],
 )
 def test_handle_event_enforces_label_prerequisites(

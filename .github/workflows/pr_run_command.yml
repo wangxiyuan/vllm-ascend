@@ -17,19 +17,36 @@
 
 name: Handle /run Command
 
+# LEGACY SHIM (RFC #26486 phase 4 transition). On branches that carry the
+# split PR CI workflows, `/run` and `/ci run` are executed by
+# pr_ci_e2e.yaml directly - no label, no event re-emission. This handler
+# remains ONLY for the frozen release branches whose own pr_test.yaml
+# still subscribes to `pull_request: labeled` and needs the `ci-run`
+# label re-armed to start a run.
+#
+# Every `run-command` repository dispatch reaches BOTH handlers (both
+# listen on the default branch), so ownership is decided by the BASE
+# BRANCH's files: if the base carries pr_ci_e2e.yaml, the new flow owns
+# the request and this shim exits silently; if it carries pr_test.yaml,
+# this shim serves it and pr_ci_e2e exits. A base with neither file gets
+# an explicit "not covered" reply.
+#
+# Removal plan: once the release branches carry the split workflows (or
+# are retired), delete this file together with the `ci-run` label
+# subscription notes in pr_test.yaml's successors.
+
 # /run re-runs the PR gate (pr_test.yaml) on the *latest* commit of a PR.
-# pr_test.yaml deliberately no longer triggers on `synchronize`, so a commit is
-# only tested when someone asks for it. Rather than duplicating the whole job
-# graph here, this handler re-emits a `pull_request: labeled` event for the PR,
-# which lets pr_test run with its normal event payload: ci-gate therefore lands
-# on the PR head SHA exactly as it did for an automatically triggered run.
+# pr_test.yaml deliberately no longer triggers on `synchronize`, so a
+# commit is only tested when someone asks for it. Rather than duplicating
+# the whole job graph here, this handler re-emits a `pull_request: labeled`
+# event for the PR, which lets pr_test run with its normal event payload.
 #
 # A commit is only ever started once through /run. Once E2E has settled the
 # head SHA, further /run comments are refused: a pass has nothing left to
 # prove, and a failure is retried far more cheaply with /rerun (failed jobs
 # only). Settled means the newest completed run concluded success, failure,
-# timeout or startup failure — a cancelled run is not a verdict on the code and
-# keeps the commit eligible.
+# timeout or startup failure — a cancelled run is not a verdict on the code
+# and keeps the commit eligible.
 on:
   repository_dispatch:
     types: [run-command]
@@ -46,7 +63,7 @@ permissions:
 
 jobs:
   run:
-    name: Trigger E2E on the latest commit
+    name: Legacy E2E trigger for old release branches
     runs-on: linux-amd64-cpu-2-hk
     container:
       image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
@@ -95,39 +112,57 @@ jobs:
         if: steps.auth.outputs.authorized == 'false'
         run: exit 1
 
-      - name: Check that the pull request can still be tested
+      - name: Check which CI flow owns the base branch
         id: eligible
         env:
+          GITHUB_TOKEN: ${{ secrets.PAT_TOKEN }}
           PR_STATE: ${{ github.event.client_payload.pull_request.state }}
           PR_MERGED: ${{ github.event.client_payload.pull_request.merged }}
           PR_BASE: ${{ github.event.client_payload.pull_request.base.ref }}
         run: |
-          # pr_test only listens on open pull requests whose base is main, *-dev
-          # or releases/v*. Re-adding the label anywhere else emits a labeled
-          # event that matches nothing, which is indistinguishable from a silent
-          # failure, so refuse up front and say why.
-          if [ "$PR_MERGED" = "true" ]; then
-            echo "::error::Pull request has already been merged."
+          # pr_test only listens on open pull requests whose base is main,
+          # *-dev or releases/v*. Re-adding the label anywhere else emits a
+          # labeled event that matches nothing, which is indistinguishable
+          # from a silent failure, so refuse up front and say why.
+          refuse() {
             echo "eligible=false" >> "$GITHUB_OUTPUT"
-            echo "reason=this pull request has already been merged" >> "$GITHUB_OUTPUT"
+            echo "reason=$1" >> "$GITHUB_OUTPUT"
+          }
+
+          if [ "$PR_MERGED" = "true" ]; then
+            refuse "this pull request has already been merged"
             exit 0
           fi
           if [ "$PR_STATE" != "open" ]; then
-            echo "::error::Pull request is not open (state: $PR_STATE)."
-            echo "eligible=false" >> "$GITHUB_OUTPUT"
-            echo "reason=this pull request is no longer open (state: $PR_STATE)" >> "$GITHUB_OUTPUT"
+            refuse "this pull request is no longer open (state: $PR_STATE)"
             exit 0
           fi
           case "$PR_BASE" in
-            main|*-dev|releases/v*)
-              echo "eligible=true" >> "$GITHUB_OUTPUT"
-              ;;
+            main|*-dev|releases/v*) ;;
             *)
-              echo "::error::Base branch '$PR_BASE' is not covered by pr_test.yaml."
-              echo "eligible=false" >> "$GITHUB_OUTPUT"
-              echo "reason=its base branch ($PR_BASE) is not covered by the E2E workflow, which only runs for main, *-dev and releases/v*" >> "$GITHUB_OUTPUT"
+              refuse "its base branch ($PR_BASE) is not covered by the E2E workflow, which only runs for main, *-dev and releases/v*"
+              exit 0
               ;;
           esac
+
+          NEW_FLOW=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/contents/.github/workflows/pr_ci_e2e.yaml?ref=$PR_BASE")
+          OLD_FLOW=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/contents/.github/workflows/pr_test.yaml?ref=$PR_BASE")
+          if [ "$NEW_FLOW" = "200" ]; then
+            # The split PR CI workflows own this base branch; pr_ci_e2e is
+            # handling the same dispatch right now. Exit without a comment
+            # so the PR does not get two bot replies.
+            echo "::notice::Base branch $PR_BASE uses the split PR CI flow; pr_ci_e2e owns this /run."
+            exit 0
+          fi
+          if [ "$OLD_FLOW" != "200" ]; then
+            refuse "its base branch ($PR_BASE) has neither the split PR CI workflows nor the legacy pr_test flow"
+            exit 0
+          fi
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
 
       - name: Post not-testable comment
         if: steps.eligible.outputs.eligible == 'false'

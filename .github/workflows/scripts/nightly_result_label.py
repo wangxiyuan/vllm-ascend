@@ -376,9 +376,20 @@ def find_gate_job(repo: str, token: str, run_id: int) -> tuple[str | None, dict 
 
 
 def nudge_gate(repo: str, token: str, pull: dict) -> str | None:
-    """Re-run the ``ci-gate`` job of the newest E2E run for the PR head.
+    """Re-evaluate the gate for the PR head after the label changed.
 
     Returns an error string when the nudge could not be issued, else ``None``.
+
+    Two gate generations are nudged:
+
+    - the commit-status gate (ci_gate_status.py, RFC #26486): a
+      ``ci-gate-evaluate`` dispatch makes the CI Gate Status bot re-derive
+      the verdict from live state, which it also does on every suite
+      completion, so the dispatch only shortens the window;
+    - the old check-run gate (release branches on the frozen pr_test.yaml
+      flow): the newest E2E run's ``ci-gate`` job is re-run, because it
+      may have read the label just before it changed.
+
     When several PRs share the head SHA, the run belonging to this PR is
     preferred (fork PR runs carry an unreliable, often empty
     ``pull_requests`` array, so a plain head-SHA match remains the fallback).
@@ -395,6 +406,27 @@ def nudge_gate(repo: str, token: str, pull: dict) -> str | None:
     if not head_sha:
         return "PR has no head SHA"
     pr_number = pull.get("number")
+
+    # The commit-status gate re-reads the label live, so the dispatch is
+    # only a wake-up call; a dispatch failure is not fatal (the next suite
+    # completion re-evaluates anyway), but it is worth a warning.
+    dispatch_status, _, _ = github(
+        f"/repos/{repo}/dispatches",
+        token,
+        method="POST",
+        payload={
+            "event_type": "ci-gate-evaluate",
+            "client_payload": {
+                "pr_number": pr_number,
+                "head_sha": head_sha,
+                "base_ref": (pull.get("base") or {}).get("ref", ""),
+            },
+        },
+    )
+    if dispatch_status == 204:
+        print("dispatched ci-gate-evaluate for the commit-status gate.")
+    else:
+        print(f"::warning::dispatching ci-gate-evaluate returned HTTP {dispatch_status}.")
 
     status, runs_data, _ = github(f"/repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100", token)
     if status != 200:

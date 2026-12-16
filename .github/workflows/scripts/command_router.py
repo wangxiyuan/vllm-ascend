@@ -88,6 +88,10 @@ DOMAIN_ROUTES: dict[str, dict[str, RouteSpec]] = {
         "presmoke": RouteSpec("ci", "presmoke", "presmoke-command", "pull-request"),
         "download": RouteSpec("ci", "download", "download-command", "pull-request"),
         "ignore-owner": RouteSpec("ci", "ignore-owner", "ignore-owner-command", "pull-request"),
+        # /ci skip grants the revert CI waiver and requires the skip_ci
+        # label; /ci skip revoke (parsed separately below) must work with or
+        # without the label, so it gets its own spec without a prerequisite.
+        "skip": RouteSpec("ci", "skip", "skip-ci-command", "pull-request", required_any_label=("skip_ci",)),
     },
     "image": {
         "build": RouteSpec(
@@ -123,6 +127,7 @@ DOMAIN_ROUTES: dict[str, dict[str, RouteSpec]] = {
 }
 
 IGNORE_OWNER_CLEAR_SPEC = RouteSpec("ci", "ignore-owner clear", "ignore-owner-clear-command", "pull-request")
+SKIP_REVOKE_SPEC = RouteSpec("ci", "skip revoke", "skip-ci-revoke-command", "pull-request")
 
 # Temporary compatibility aliases for flat commands while contributors migrate.
 LEGACY_ALIASES: dict[str, RouteSpec] = {
@@ -196,6 +201,13 @@ def parse_command(body: str) -> RouteMatch | RouteError | None:
                 spec=IGNORE_OWNER_CLEAR_SPEC,
                 args="",
                 raw_command="/ci ignore-owner clear",
+                legacy_alias=False,
+            )
+        if head == "ci" and action == "skip" and args.lower() == "revoke":
+            return RouteMatch(
+                spec=SKIP_REVOKE_SPEC,
+                args="",
+                raw_command="/ci skip revoke",
                 legacy_alias=False,
             )
         return RouteMatch(

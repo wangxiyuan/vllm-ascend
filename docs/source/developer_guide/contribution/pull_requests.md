@@ -34,7 +34,7 @@ Put detailed accuracy and performance results in the pull request description, n
 
 ## PR title
 
-Include one change-type tag in the title. The [CI title check](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml) accepts exactly these tags, case-insensitively. A title without one of them fails before any test runs.
+Include one change-type tag in the title. The [CI title check](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_basic.yaml) accepts exactly these tags, case-insensitively. A title without one of them fails before any test runs.
 
 | Tag | Use for |
 | --- | --- |

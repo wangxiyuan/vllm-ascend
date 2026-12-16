@@ -1,0 +1,294 @@
+#
+# Copyright (c) 2026 vLLM Ascend contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+name: PR CI Context
+
+# Shared context job for the split PR CI workflows (pr_basic.yaml,
+# pr_ci_e2e.yaml, pr_ci_main2main.yaml): PR title validation, the path
+# category filters that drive test selection and the gate, and the
+# verified vLLM refs for the branch. Extracted from pr_test.yaml's
+# pre-commit job so the split workflows cannot drift apart; the path
+# filters here are the single source of truth for "does this PR need NPU
+# tests" (non_ut_src / ci_pipeline_logic) that ci_gate_status.py consumes
+# through the ci-gate-context artifact.
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: 'The PR number (title lookup and PR diff fetch).'
+        required: true
+        type: string
+      head_sha:
+        description: 'The PR head SHA to check out.'
+        required: true
+        type: string
+      base_ref:
+        description: 'The PR base branch (paths-filter base and ref policy).'
+        required: true
+        type: string
+      event_base_sha:
+        description: 'The base SHA carried by the triggering event payload.'
+        required: true
+        type: string
+      has_main2main:
+        description: '"true" widens main to the release tag for the NPU matrix (main2main workflow only).'
+        required: true
+        type: string
+    outputs:
+      src:
+        description: 'Any source path changed (incl. tests/ut).'
+        value: ${{ jobs.context.outputs.src }}
+      non_ut_src:
+        description: 'Source paths minus tests/ut: the E2E-required axis.'
+        value: ${{ jobs.context.outputs.non_ut_src }}
+      ci_pipeline_logic:
+        description: 'CI pipeline logic changed (smoke-suite axis).'
+        value: ${{ jobs.context.outputs.ci_pipeline_logic }}
+      ut_relevant:
+        description: 'Paths the recommender maps onto the cpu-ut alias.'
+        value: ${{ jobs.context.outputs.ut_relevant }}
+      lint_tracker:
+        description: 'Dependency files changed; installs requirements-dev.'
+        value: ${{ jobs.context.outputs.lint_tracker }}
+      vllm_ref:
+        description: 'Primary vLLM ref for this branch.'
+        value: ${{ jobs.context.outputs.vllm_ref }}
+      target:
+        description: 'Which rule produced vllm_ref: "main" or "release".'
+        value: ${{ jobs.context.outputs.target }}
+      vllm_versions:
+        description: 'JSON array of vLLM refs for the NPU matrix.'
+        value: ${{ jobs.context.outputs.vllm_versions }}
+      cpu_ut_versions:
+        description: 'JSON array of vLLM refs for the cpu-ut matrix.'
+        value: ${{ jobs.context.outputs.cpu_ut_versions }}
+      lint_vllm_ref:
+        description: 'vLLM ref used for static checking.'
+        value: ${{ jobs.context.outputs.lint_vllm_ref }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  context:
+    runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+    outputs:
+      src: ${{ steps.filter.outputs.src }}
+      non_ut_src: ${{ steps.filter.outputs.non_ut_src }}
+      ci_pipeline_logic: ${{ steps.filter.outputs.ci_pipeline_logic }}
+      ut_relevant: ${{ steps.filter.outputs.ut_relevant }}
+      lint_tracker: ${{ steps.filter.outputs.lint_tracker }}
+      vllm_ref: ${{ steps.vllm.outputs.vllm_ref }}
+      target: ${{ steps.vllm.outputs.target }}
+      vllm_versions: ${{ steps.vllm.outputs.vllm_versions }}
+      cpu_ut_versions: ${{ steps.vllm.outputs.cpu_ut_versions }}
+      lint_vllm_ref: ${{ steps.vllm.outputs.lint_vllm_ref }}
+    steps:
+      - name: Validate PR title prefix
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR_TITLE=$(curl -sSf -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.v3+json" \
+            "https://api.github.com/repos/${{ github.repository }}/pulls/${{ inputs.pr_number }}" \
+            | python3 -c "import sys,json; print(json.load(sys.stdin)['title'])") || {
+              echo "::error::Failed to fetch PR title from GitHub API"
+              exit 1
+            }
+
+          if [ -z "$PR_TITLE" ]; then
+            echo "::error::PR title cannot be empty"
+            exit 1
+          fi
+
+          echo "Checking PR title: $PR_TITLE"
+
+          VALID_PREFIXES='\[(BugFix|Performance|Test|CI|Feature|Doc|Misc|Community|Refactor|Revert)\]'
+
+          if ! echo "$PR_TITLE" | grep -iqE "$VALID_PREFIXES"; then
+            echo "::error::PR title must contain one of the following prefixes: [BugFix], [Performance], [Test], [CI], [Feature], [Doc], [Misc], [Community], [Refactor], [Revert]"
+            echo "::error::Example: '[Feature] Add new optimization pass' or 'Add new feature [Feature]'"
+            exit 1
+          fi
+
+          echo "✓ PR title prefix is valid"
+
+      - name: Checkout the PR head
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.head_sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Read verified vLLM refs
+        id: vllm
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+          HAS_MAIN2MAIN: ${{ inputs.has_main2main }}
+        run: |
+          # The ref policy (main tracks the verified commit, releases/v* are
+          # pinned to the tag, main2main widening) and its validation live in
+          # a tested script; the contract is pinned by
+          # .github/workflows/scripts/tests/test_resolve_vllm_refs.py.
+          python3 .github/workflows/scripts/resolve_vllm_refs.py
+
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          # repository_dispatch runs have no PR context, so the base is
+          # always given explicitly; dorny lists the changed files via the
+          # API in that mode.
+          base: ${{ inputs.base_ref }}
+          # Make negated patterns final so Markdown-only changes do not match src.
+          predicate-quantifier: some-with-excludes
+          filters: |
+            lint_tracker:
+              - 'requirements.txt'
+              - 'requirements-dev.txt'
+              - 'requirements-lint.txt'
+            # Source paths that require precision/full test execution. This
+            # category is the single source of truth for "does this PR need
+            # NPU tests" and is consumed by every downstream job.
+            src:
+              - 'vllm_ascend/**'
+              - 'setup.py'
+              - 'csrc/**'
+              - 'packages.txt'
+              - 'requirements.txt'
+              - 'requirements-dev.txt'
+              - 'pyproject.toml'
+              - 'cmake/**'
+              - 'tests/ut/**'
+              - 'tests/e2e/pull_request/**'
+              - 'tests/e2e/*.py'
+              - 'tests/e2e/*.sh'
+              - 'tools/**'
+              # Developer-run tooling tests; not in any CI lane (same policy
+              # as .github/workflows/scripts/tests).
+              - '!tools/tests/**'
+              - 'CMakeLists.txt'
+              # Requires a run-enabling label, but stays out of ci_pipeline so
+              # ready-precise is not escalated to the full suite.
+              - '.github/workflows/scripts/test_selector.py'
+              - '!**/*.md'
+              # Comment-only patch catalog; editing it does not affect runtime code.
+              - '!vllm_ascend/patch/__init__.py'
+              - '!tools/collect_contributors.py'
+              # CI pipeline files: a PR that touches the test selection or
+              # execution pipeline itself selects the full suite, with or
+              # without a run-enabling label, because the precise-selection
+              # result can no longer be trusted. estimated_times.yaml is
+              # intentionally omitted: it only affects load-balanced
+              # partitioning, not which tests are recommended, so timing-only
+              # PRs keep the recommendation.
+              # test_selector.py is listed under src instead: a label is
+              # required, and ready-precise keeps the precise path.
+            # src without tests/ut/**: this is the single source of truth for
+            # "does this PR need E2E before merge". A PR whose only src paths
+            # are unit tests still runs its changed UT files through the
+            # recommendation + cpu-ut, but never needs a run-enabling label,
+            # because it cannot affect NPU behavior.
+            non_ut_src:
+              - 'vllm_ascend/**'
+              - 'setup.py'
+              - 'csrc/**'
+              - 'packages.txt'
+              - 'requirements.txt'
+              - 'requirements-dev.txt'
+              - 'pyproject.toml'
+              - 'cmake/**'
+              - '!tests/ut/**'
+              - 'CMakeLists.txt'
+              - 'tests/e2e/pull_request/**'
+              - 'tests/e2e/*.py'
+              - 'tests/e2e/*.sh'
+              - 'tools/**'
+              - '!tools/tests/**'
+              - '!**/*.md'
+              - '!vllm_ascend/patch/__init__.py'
+              - '!tools/collect_contributors.py'
+              - '.github/workflows/scripts/test_selector.py'
+            # A PR touching logic selects the smoke pair when it touches no
+            # source paths (and the full suite under main2main). Pure data
+            # files are not tracked here: their waiver eligibility is the
+            # WAIVABLE_GITHUB_PATHS list in revert_waiver.py, which is what
+            # keeps config-only revert PRs on skip_ci.
+            ci_pipeline_logic:
+              # The split PR CI workflows and their helpers.
+              - '.github/workflows/pr_basic.yaml'
+              - '.github/workflows/pr_ci_e2e.yaml'
+              - '.github/workflows/pr_ci_a5.yaml'
+              - '.github/workflows/pr_ci_main2main.yaml'
+              - '.github/workflows/bot_ci_gate_status.yaml'
+              - '.github/workflows/_pr_context.yaml'
+              - '.github/workflows/_select_tests_ci.yaml'
+              - '.github/workflows/_selected_tests.yaml'
+              - '.github/workflows/_selected_tests_upstream.yaml'
+              - '.github/workflows/pr_test.yaml'
+              - '.github/workflows/scripts/select_tests.py'
+              - '.github/workflows/scripts/run_selected_tests.sh'
+              - '.github/workflows/scripts/coverage.py'
+              - '.github/workflows/scripts/command_router.py'
+              - '.github/workflows/scripts/ci_gate_status.py'
+              # The extracted decision cores: the status gate verdict, the
+              # old in-run gate (release branches), the selection mode, and
+              # the vLLM ref policy.
+              - '.github/workflows/scripts/ci_gate.py'
+              - '.github/workflows/scripts/selection_mode.py'
+              - '.github/workflows/scripts/resolve_vllm_refs.py'
+              # Routing metadata — controls which tests run and on which runner.
+              - '.github/workflows/configs/test_config.yaml'
+              # Executable Python — writes GITHUB_OUTPUT for the cache workflow.
+              - '.github/workflows/scripts/resolve_csrc_cache_targets.py'
+              # Reusable workflow YAMLs — may contain run: blocks.
+              - '.github/workflows/_ensure_csrc_cache.yaml'
+              - '.github/workflows/_build_csrc_cache.yaml'
+              # Dependency / build config — affects tests across the repo.
+              - 'requirements.txt'
+              - 'requirements-dev.txt'
+              - 'pyproject.toml'
+            # Paths the recommender does not map onto CPU UT, plus csrc/.
+            # tests/** covers helpers the suite imports, including
+            # tests/deepseek_v41_utils.py and tests/e2e/common/**. Selectable
+            # test_*.py files under tests/ut and tests/e2e/pull_request stay
+            # out so a precise recommendation still runs only that file.
+            # Dockerfile* and top-level workflow YAML are read by
+            # test_gdn_window_guard.
+            ut_relevant:
+              - 'setup.py'
+              - 'packages.txt'
+              - 'CMakeLists.txt'
+              - 'cmake/**'
+              - 'csrc/**'
+              - 'tests/**'
+              - '!tests/ut/test_*.py'
+              - '!tests/ut/**/test_*.py'
+              - '!tests/e2e/pull_request/test_*.py'
+              - '!tests/e2e/pull_request/**/test_*.py'
+              - 'examples/**'
+              - 'tools/**'
+              - '!tools/tests/**'
+              - 'Dockerfile*'
+              - '.github/workflows/*.yml'
+              - '.github/workflows/*.yaml'
+              - '.github/vllm-main-verified.commit'
+              - '.github/vllm-release-tag.commit'
+              - '!**/*.md'

@@ -46,7 +46,9 @@ name: Post Coverage Comment
 on:
   workflow_run:
     workflows:
-      - E2E
+      - E2E # pr_test.yaml, the release-branch flow
+      - PR CI Basic # pr_basic.yaml, the split flow's lightweight tier
+      - PR CI E2E # pr_ci_e2e.yaml, the split flow's precise suite
     types:
       - completed
 

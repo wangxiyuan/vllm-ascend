@@ -1,0 +1,429 @@
+#
+# Copyright (c) 2026 vLLM Ascend contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+name: PR CI Select Tests
+
+# The single producer of test_groups / base_sha / has_tests for the split
+# PR CI workflows, extracted verbatim from pr_test.yaml's select-tests job
+# (needs.pre-commit.outputs.* became inputs.*). The caller passes the
+# path-filter categories from _pr_context.yaml and the PR label facts;
+# this workflow decides the mode, scopes the selection, and uploads the
+# ci-gate-context artifact ci_gate_status.py reads for the required-suite
+# decision (non_ut_src / ci_pipeline_logic).
+#
+# Selection modes (selection_mode.py, unchanged):
+#   recommended - ready-precise, or no run-enabling label, with coverage
+#                 paths; ut_relevant appends the cpu-ut alias.
+#   smoke       - a pipeline-only PR (ci_pipeline_logic without src).
+#   all         - main2main.
+#   none        - the diff recommends no tests and ut_relevant is not set.
+#
+# Callers must NOT pass has_main2main=true to this workflow for the
+# precise lane: the main2main suite lives in pr_ci_main2main.yaml, which
+# is the only caller allowed to set it.
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        required: true
+        type: string
+      head_sha:
+        required: true
+        type: string
+      base_ref:
+        required: true
+        type: string
+      event_base_sha:
+        required: true
+        type: string
+      src:
+        required: true
+        type: string
+      non_ut_src:
+        required: true
+        type: string
+      ci_pipeline_logic:
+        required: true
+        type: string
+      ut_relevant:
+        required: true
+        type: string
+      has_main2main:
+        required: true
+        type: string
+      has_ready_precise:
+        required: true
+        type: string
+      has_no_run_label:
+        required: true
+        type: string
+      status_context:
+        description: 'The suite context this selection serves (ci-basic, ci-e2e, ci-e2e-main2main).'
+        required: true
+        type: string
+    outputs:
+      has_tests:
+        value: ${{ jobs.select-tests.outputs.has_tests }}
+      test_groups:
+        value: ${{ jobs.select-tests.outputs.test_groups }}
+      has_ut:
+        value: ${{ jobs.select-tests.outputs.has_ut }}
+      ut_test_groups:
+        value: ${{ jobs.select-tests.outputs.ut_test_groups }}
+      matched_modules:
+        value: ${{ jobs.select-tests.outputs.matched_modules }}
+      csrc_cache_target_ids:
+        value: ${{ jobs.select-tests.outputs.csrc_cache_target_ids }}
+      base_sha:
+        value: ${{ jobs.select-tests.outputs.base_sha }}
+      source:
+        value: ${{ jobs.select-tests.outputs.source }}
+      coverage_config_errors:
+        value: ${{ jobs.select-tests.outputs.coverage_config_errors }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  select-tests:
+    # test_selector.py and the precision-test plug fetch the PR diff via the
+    # GitHub API, which needs pull-requests: read.
+    runs-on: linux-amd64-cpu-4-hk
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+    outputs:
+      has_tests: ${{ steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.scope-smoke.outputs.has_tests || steps.noop.outputs.has_tests }}
+      test_groups: ${{ steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.scope-smoke.outputs.test_groups || steps.noop.outputs.test_groups }}
+      has_ut: ${{ steps.scope-rec.outputs.has_ut || steps.scope-all.outputs.has_ut || steps.scope-smoke.outputs.has_ut || steps.noop.outputs.has_ut }}
+      ut_test_groups: ${{ steps.scope-rec.outputs.ut_test_groups || steps.scope-all.outputs.ut_test_groups || steps.scope-smoke.outputs.ut_test_groups || steps.noop.outputs.ut_test_groups }}
+      matched_modules: ${{ steps.scope-rec.outputs.matched_modules || steps.scope-all.outputs.matched_modules || steps.scope-smoke.outputs.matched_modules || steps.noop.outputs.matched_modules }}
+      csrc_cache_target_ids: ${{ steps.cache-targets.outputs.target_ids }}
+      base_sha: ${{ steps.source-snapshot.outputs.base_sha }}
+      # source reports which path produced the tests: "recommended", "all",
+      # "smoke", or "none".
+      source: ${{ steps.decide.outputs.mode }}
+      # Failing coverage-config items, one per line with the fix. Lets the
+      # gate put them in its failure reason instead of a pointer to the log.
+      coverage_config_errors: ${{ steps.coverage-config.outputs.coverage_config_errors || '' }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout vllm-project/vllm-ascend repo
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve source snapshot
+        id: source-snapshot
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+          EVENT_BASE_SHA: ${{ inputs.event_base_sha }}
+        run: |
+          # Resolve the moving base branch once so test selection, cache
+          # production, and cache consumption all receive one immutable SHA.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git config user.name "vllm-ascend-ci"
+          git config user.email "vllm-ascend-ci@users.noreply.github.com"
+          git fetch origin "$BASE_REF"
+          BASE_SHA=$(git rev-parse FETCH_HEAD)
+
+          # The workflow graph was loaded when the event was created. If its
+          # cache control files changed on the base branch since then, pairing
+          # the old graph with the new helpers could produce incompatible keys.
+          # A rerun reloads the workflow and helpers from a consistent revision.
+          if ! git diff --quiet "$EVENT_BASE_SHA" "$BASE_SHA" -- \
+            .github/workflows/_ensure_csrc_cache.yaml \
+            .github/workflows/_build_csrc_cache.yaml \
+            .github/workflows/configs/csrc_cache_targets.json \
+            .github/workflows/scripts/resolve_csrc_cache_targets.py; then
+            echo "::error::CSRC build workflows changed on $BASE_REF, please rebase the code."
+            echo "::error::Trigger a new PR workflow run."
+            exit 1
+          fi
+
+          git rebase "$BASE_SHA"
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Download test case map and coverage package
+        # Only the recommendation branch consults these artifacts; main2main
+        # and pipeline-only runs skip the download entirely.
+        if: ${{ inputs.has_main2main != 'true' && !(inputs.ci_pipeline_logic == 'true' && inputs.src != 'true') && (inputs.has_no_run_label == 'true' || inputs.has_ready_precise == 'true') }}
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set -euo pipefail
+          OBS="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test"
+          # coverage_release_branch.txt names the one release branch that has
+          # its own package, for example releases/v0.30.0. Only a PR into that
+          # branch uses coverage-v0.30.0.tar. Every other target uses main.
+          suffix=""
+          pointer_code=$(curl -sSL --retry 3 --retry-delay 5 \
+            -o coverage_release_branch.txt -w "%{http_code}" \
+            "${OBS}/coverage_release_branch.txt" || echo "000")
+          if [ "${pointer_code}" = "200" ] && [ -s coverage_release_branch.txt ]; then
+            release_branch=$(tr -d '[:space:]' < coverage_release_branch.txt)
+            echo "Supported release coverage branch: ${release_branch}"
+            if [ "${BASE_REF}" = "${release_branch}" ] \
+              && [[ "${release_branch}" =~ ^releases/(v[0-9][0-9A-Za-z._-]*)$ ]]; then
+              suffix="${BASH_REMATCH[1]}"
+            fi
+          else
+            echo "No coverage_release_branch.txt on OBS (HTTP ${pointer_code}); using main"
+            rm -f coverage_release_branch.txt
+          fi
+
+          if [ -n "${suffix}" ]; then
+            echo "Using coverage-${suffix}.tar for ${BASE_REF}"
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/test_case_map-${suffix}.json" -o test_case_map.json
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/coverage-${suffix}.tar" -o coverage.tar
+            echo "COVERAGE_EXTRA_OBJECT=extra_recommended_tests-${suffix}.yaml" >> "${GITHUB_ENV}"
+          else
+            echo "Using main coverage package for ${BASE_REF}"
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/test_case_map.json" -o test_case_map.json
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/coverage.tar" -o coverage.tar
+            if [ "${BASE_REF}" = "main" ]; then
+              echo "COVERAGE_EXTRA_OBJECT=extra_recommended_tests.yaml" >> "${GITHUB_ENV}"
+            fi
+          fi
+          du -h test_case_map.json coverage.tar
+          tar xf coverage.tar vllm-ascend/covstub
+          test -d vllm-ascend/covstub
+          echo "Extracted vllm-ascend/covstub"
+          find vllm-ascend/covstub -maxdepth 2 -type d | head -20 || true
+
+      - name: Recommend tests for current PR
+        id: recommend
+        if: ${{ inputs.has_main2main != 'true' && !(inputs.ci_pipeline_logic == 'true' && inputs.src != 'true') && (inputs.has_no_run_label == 'true' || inputs.has_ready_precise == 'true') }}
+        run: |
+          set -euo pipefail
+          PR_SPEC="${{ github.repository }}#${{ inputs.pr_number }}"
+          echo "Selecting tests for PR: ${PR_SPEC}"
+          python3 .github/workflows/scripts/test_selector.py \
+            --github-pr "${PR_SPEC}" \
+            --source-dir ./vllm-ascend/covstub \
+            --map-file test_case_map.json
+
+      # Extra OBS tests are merged only for main and for the release branch
+      # named in coverage_release_branch.txt. Other targets skip the list.
+      # Also skip when the PR has no src paths. Do not skip this job:
+      # ready-precise runs depend on the recommendation succeeding.
+      - name: Merge extra tests from YAML
+        if: ${{ inputs.src == 'true' && (inputs.has_no_run_label == 'true' || inputs.has_ready_precise == 'true') }}
+        run: |
+          set -euo pipefail
+          EXTRA_OBJECT="${COVERAGE_EXTRA_OBJECT:-}"
+          if [ -z "${EXTRA_OBJECT}" ]; then
+            echo "PR target is not main or the supported release coverage branch; skip extra tests"
+            exit 0
+          fi
+          OBS_EXTRA_URL="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test/${EXTRA_OBJECT}"
+          http_code=$(curl -sSL --retry 3 --retry-delay 5 -o extra_recommended_tests.obs.yaml -w "%{http_code}" "${OBS_EXTRA_URL}" || echo "000")
+          if [ "${http_code}" = "200" ] && [ -s extra_recommended_tests.obs.yaml ]; then
+            echo "Downloaded ${EXTRA_OBJECT} from OBS"
+            python3 .github/workflows/scripts/merge_extra_recommended_tests.py \
+              --list-file recommended_pytest_paths.txt \
+              --extra-yaml extra_recommended_tests.obs.yaml
+          else
+            echo "No ${EXTRA_OBJECT} on OBS (HTTP ${http_code}); skipped"
+            rm -f extra_recommended_tests.obs.yaml
+          fi
+
+      # Split in two so the failing items reach the gate through a job
+      # output: a step's outputs are only reliable when the step succeeds.
+      - name: Validate test coverage config
+        id: coverage-config
+        run: |
+          errors_file="${RUNNER_TEMP}/coverage_config_errors.txt"
+          # A PR that moves many test files can fail on hundreds of items.
+          # The gate copies them into one PR comment, so cap what is passed
+          # on; the step log still lists them.
+          max_reported_errors=20
+          # The shell runs with -e, so the exit status is read here rather
+          # than from $?.
+          if ! python3 .github/workflows/scripts/coverage.py --errors-file "${errors_file}"; then
+            {
+              echo "coverage_config_errors<<__COVERAGE_CONFIG_ERRORS__"
+              head -n "${max_reported_errors}" "${errors_file}"
+              hidden=$(( $(wc -l < "${errors_file}") - max_reported_errors ))
+              if [ "${hidden}" -gt 0 ]; then
+                echo "... and ${hidden} more; open the 'Validate test coverage config' step for the full list."
+              fi
+              echo "__COVERAGE_CONFIG_ERRORS__"
+            } >> "${GITHUB_OUTPUT}"
+          fi
+          # Deliberately not failing here; the next step does.
+          exit 0
+
+      - name: Reject invalid test coverage config
+        if: steps.coverage-config.outputs.coverage_config_errors != ''
+        run: |
+          echo "Test coverage config is invalid; see the errors reported by the previous step."
+          exit 1
+
+      - name: Decide test selection mode
+        id: decide
+        # The branch semantics (all / smoke / recommended / none, the cpu-ut
+        # alias, the no-fallback error paths) live in a tested script; the
+        # contract is pinned by
+        # .github/workflows/scripts/tests/test_selection_mode.py.
+        env:
+          HAS_MAIN2MAIN: ${{ inputs.has_main2main }}
+          HAS_READY_PRECISE: ${{ inputs.has_ready_precise }}
+          HAS_NO_RUN_LABEL: ${{ inputs.has_no_run_label }}
+          SRC: ${{ inputs.src }}
+          CI_PIPELINE_LOGIC: ${{ inputs.ci_pipeline_logic }}
+          RECOMMEND_RESULT: ${{ steps.recommend.outcome }}
+          COVERAGE_PATHS_FILE: recommended_pytest_paths.txt
+          COVERAGE_PATHS_OUT_FILE: ${{ runner.temp }}/final_selected_paths.txt
+          UT_RELEVANT: ${{ inputs.ut_relevant }}
+        run: python3 .github/workflows/scripts/selection_mode.py
+
+      - name: Select tests from coverage recommendations
+        id: scope-rec
+        if: steps.decide.outputs.mode == 'recommended'
+        env:
+          LIST_FILE: ${{ runner.temp }}/final_selected_paths.txt
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "Selected paths:"
+          cat "$LIST_FILE"
+          python3 .github/workflows/scripts/select_tests.py \
+            --test-list-file "$LIST_FILE" \
+            --separate-cpu-ut \
+            --skip-a5
+
+      - name: Select all tests
+        id: scope-all
+        if: steps.decide.outputs.mode == 'all'
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 .github/workflows/scripts/select_tests.py \
+            --all-tests \
+            --separate-cpu-ut \
+            --skip-a5
+
+      - name: Select the CI pipeline smoke suite
+        id: scope-smoke
+        # Pipeline-only PR: one UT and one E2E file from curated_tests.smoke
+        # (configs/test_config.yaml) to prove the machinery end to end. The
+        # E2E part still waits for the caller's label gate.
+        if: steps.decide.outputs.mode == 'smoke'
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 .github/workflows/scripts/select_tests.py \
+            --curated smoke \
+            --separate-cpu-ut
+
+      - name: Set no-tests output when no tests selected
+        id: noop
+        if: steps.decide.outputs.mode == 'none'
+        run: |
+          {
+            echo "has_tests=false"
+            echo "test_groups=[]"
+            echo "has_ut=false"
+            echo "ut_test_groups=[]"
+            echo "matched_modules="
+            echo "csrc_cache_target_ids=[]"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Add upstream test cache target
+        id: cache-targets
+        env:
+          SELECTED_TARGET_IDS: ${{ steps.scope-rec.outputs.csrc_cache_target_ids || steps.scope-all.outputs.csrc_cache_target_ids || steps.scope-smoke.outputs.csrc_cache_target_ids || steps.noop.outputs.csrc_cache_target_ids }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          target_ids = json.loads(os.environ["SELECTED_TARGET_IDS"])
+          target_ids = sorted(set(target_ids) | {"a2-arm64-ubuntu"})
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print("target_ids=" + json.dumps(target_ids, separators=(",", ":")), file=output)
+          PY
+
+      - name: Write ci-gate context facts
+        # ci_gate_status.py reads this artifact to decide which suites the
+        # PR owes (non_ut_src / ci_pipeline_logic). Written under always()
+        # so a failed selection still leaves the path categories behind;
+        # skipped scope steps contribute empty strings for their fields.
+        if: ${{ always() }}
+        env:
+          CI_GATE_CONTEXT_FILE: ${{ runner.temp }}/ci-gate-context.json
+          SELECT_STATUS_CONTEXT: ${{ inputs.status_context }}
+          SELECT_PR_NUMBER: ${{ inputs.pr_number }}
+          SELECT_HEAD_SHA: ${{ inputs.head_sha }}
+          SELECT_BASE_REF: ${{ inputs.base_ref }}
+          SELECT_SRC: ${{ inputs.src }}
+          SELECT_NON_UT_SRC: ${{ inputs.non_ut_src }}
+          SELECT_CI_PIPELINE_LOGIC: ${{ inputs.ci_pipeline_logic }}
+          SELECT_UT_RELEVANT: ${{ inputs.ut_relevant }}
+          SELECT_HAS_MAIN2MAIN: ${{ inputs.has_main2main }}
+          SELECT_HAS_READY_PRECISE: ${{ inputs.has_ready_precise }}
+          SELECT_HAS_NO_RUN_LABEL: ${{ inputs.has_no_run_label }}
+          SELECT_SOURCE: ${{ steps.decide.outputs.mode }}
+          SELECT_HAS_TESTS: ${{ steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.scope-smoke.outputs.has_tests || steps.noop.outputs.has_tests }}
+          SELECT_HAS_UT: ${{ steps.scope-rec.outputs.has_ut || steps.scope-all.outputs.has_ut || steps.scope-smoke.outputs.has_ut || steps.noop.outputs.has_ut }}
+          SELECT_MATCHED_MODULES: ${{ steps.scope-rec.outputs.matched_modules || steps.scope-all.outputs.matched_modules || steps.scope-smoke.outputs.matched_modules || steps.noop.outputs.matched_modules }}
+          SELECT_COVERAGE_ERRORS: ${{ steps.coverage-config.outputs.coverage_config_errors }}
+        run: |
+          # The JSON fields mirror ci_gate_status.GateInput.
+          python3 - <<'PY'
+          import json
+          import os
+
+          facts = {
+              "status_context": os.environ["SELECT_STATUS_CONTEXT"],
+              "pr_number": int(os.environ["SELECT_PR_NUMBER"]),
+              "head_sha": os.environ["SELECT_HEAD_SHA"],
+              "base_ref": os.environ["SELECT_BASE_REF"],
+              "src": os.environ["SELECT_SRC"],
+              "non_ut_src": os.environ["SELECT_NON_UT_SRC"],
+              "ci_pipeline_logic": os.environ["SELECT_CI_PIPELINE_LOGIC"],
+              "ut_relevant": os.environ["SELECT_UT_RELEVANT"],
+              "has_main2main": os.environ["SELECT_HAS_MAIN2MAIN"],
+              "has_ready_precise": os.environ["SELECT_HAS_READY_PRECISE"],
+              "has_no_run_label": os.environ["SELECT_HAS_NO_RUN_LABEL"],
+              "selection_source": os.environ.get("SELECT_SOURCE", ""),
+              "has_tests": os.environ.get("SELECT_HAS_TESTS", ""),
+              "has_ut": os.environ.get("SELECT_HAS_UT", ""),
+              "matched_modules": os.environ.get("SELECT_MATCHED_MODULES", ""),
+              "coverage_config_errors": os.environ.get("SELECT_COVERAGE_ERRORS", ""),
+          }
+          with open(os.environ["CI_GATE_CONTEXT_FILE"], "w", encoding="utf-8") as handle:
+              json.dump(facts, handle)
+          print(open(os.environ["CI_GATE_CONTEXT_FILE"]).read())
+          PY
+
+      - name: Upload ci-gate context facts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-gate-context
+          retention-days: 30
+          if-no-files-found: error
+          path: ${{ runner.temp }}/ci-gate-context.json

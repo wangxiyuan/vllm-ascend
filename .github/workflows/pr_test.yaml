@@ -137,6 +137,7 @@ jobs:
       has_main2main: ${{ steps.resolve.outputs.has_main2main }}
       has_no_run_label: ${{ steps.resolve.outputs.has_no_run_label }}
       basic_missing: ${{ steps.resolve.outputs.basic_missing }}
+      precise_skip: ${{ steps.resolve.outputs.precise_skip }}
     steps:
       - name: Resolve mode and validate the request
         id: resolve
@@ -391,10 +392,26 @@ jobs:
             echo "$context -> pending (HTTP $code)"
           }
 
+          # Incremental /ci run: when the precise suite already passed on
+          # this head (label still set), only the newly authorized
+          # a5/main2main suites run - the green ci-e2e stands.
+          PRECISE_SKIP=false
+          if [ "$MODE" = "e2e" ] && [ "$HAS_READY_PRECISE" = "true" ] &&
+            [ "$HAS_MAIN2MAIN" != "true" ] && [ "$E2E" = "success" ]; then
+            PRECISE_SKIP=true
+          fi
+          emit "precise_skip=$PRECISE_SKIP"
+
+          # A pending status is written only for a suite that will actually
+          # run: an unlabeled source PR leaves ci-e2e absent (the gate
+          # reports the missing status with the add-a-label guidance), and
+          # a skipped-precise run keeps the existing green status.
           case "$MODE" in
             e2e)
-              if [ "$HAS_MAIN2MAIN" != "true" ]; then
-                write_pending ci-e2e
+              if [ "$HAS_MAIN2MAIN" != "true" ] && [ "$PRECISE_SKIP" != "true" ]; then
+                if [ "$HAS_READY_PRECISE" = "true" ]; then
+                  write_pending ci-e2e
+                fi
                 if [ "$BASIC_MISSING" = "true" ]; then
                   write_pending ci-basic
                 fi
@@ -853,6 +870,7 @@ jobs:
         needs.mode.outputs.proceed == 'true' &&
         needs.select-tests.result == 'success' &&
         needs.select-tests.outputs.has_tests == 'true' &&
+        needs.mode.outputs.precise_skip != 'true' &&
         (needs.mode.outputs.mode == 'main2main' ||
          (needs.mode.outputs.mode == 'e2e' &&
           needs.mode.outputs.has_main2main != 'true' &&
@@ -890,6 +908,7 @@ jobs:
           (needs.mode.outputs.mode == 'e2e' &&
            needs.mode.outputs.has_main2main != 'true' &&
            needs.mode.outputs.has_ready_precise == 'true' &&
+           needs.mode.outputs.precise_skip != 'true' &&
            (needs.mode.outputs.basic_missing == 'false' || needs.pre-commit.result == 'success'))
         ) &&
         needs.select-tests.outputs.has_tests == 'true'
@@ -924,6 +943,7 @@ jobs:
         ) &&
         needs.mode.outputs.has_main2main != 'true' &&
         needs.mode.outputs.has_ready_precise == 'true' &&
+        needs.mode.outputs.precise_skip != 'true' &&
         (needs.mode.outputs.basic_missing == 'false' || needs.pre-commit.result == 'success') &&
         needs.select-tests.outputs.has_tests == 'true'
       }}
@@ -1072,6 +1092,7 @@ jobs:
           HAS_READY_PRECISE: ${{ needs.mode.outputs.has_ready_precise }}
           HAS_MAIN2MAIN: ${{ needs.mode.outputs.has_main2main }}
           BASIC_MISSING: ${{ needs.mode.outputs.basic_missing }}
+          PRECISE_SKIP: ${{ needs.mode.outputs.precise_skip }}
           CONTEXT_RESULT: ${{ needs.context.result }}
           PRE_COMMIT_RESULT: ${{ needs.pre-commit.result }}
           SELECT_RESULT: ${{ needs.select-tests.result }}
@@ -1122,23 +1143,26 @@ jobs:
               emit("publish_basic", "true")
 
           elif mode == "e2e":
-              # 1. The lightweight tier, when this run executed it.
+              # 1. The lightweight tier, when this run executed it. Under
+              # main2main the selection lives in the main2main mode (this
+              # mode skips it), so the tier here is pre-commit alone.
               tier_ok = True
               if env("BASIC_MISSING") == "true":
-                  for name, result in (
-                      ("pre-commit", env("PRE_COMMIT_RESULT")),
-                      ("select-tests", env("SELECT_RESULT")),
-                  ):
+                  for name, result in (("pre-commit", env("PRE_COMMIT_RESULT")),):
                       if result != "success":
                           tier_ok = False
                           problems.append(f"{name} ended as '{result}'")
-                  if env("HAS_UT") == "true" and env("CPU_UT_RESULT") not in ("success", "skipped"):
-                      tier_ok = False
-                      problems.append(f"cpu-ut ended as '{env('CPU_UT_RESULT')}'")
-                  coverage_errors = env("COVERAGE_CONFIG_ERRORS")
-                  if coverage_errors:
-                      tier_ok = False
-                      problems.append(coverage_errors.splitlines()[0])
+                  if env("HAS_MAIN2MAIN") != "true":
+                      if env("SELECT_RESULT") != "success":
+                          tier_ok = False
+                          problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
+                      if env("HAS_UT") == "true" and env("CPU_UT_RESULT") not in ("success", "skipped"):
+                          tier_ok = False
+                          problems.append(f"cpu-ut ended as '{env('CPU_UT_RESULT')}'")
+                      coverage_errors = env("COVERAGE_CONFIG_ERRORS")
+                      if coverage_errors:
+                          tier_ok = False
+                          problems.append(coverage_errors.splitlines()[0])
               emit("tier_ran", "true" if env("BASIC_MISSING") == "true" else "false")
               emit("tier_state", "success" if tier_ok else "failure")
               emit("tier_reason", "; ".join(problems)[:3500] if not tier_ok else "")
@@ -1148,9 +1172,21 @@ jobs:
               # main2main. Without the label ci-e2e is NOT written at all:
               # the gate reports the missing status with the add-a-label
               # guidance, and a later /ci run (after the label lands) is a
-              # fresh request, not an already_failed refusal.
+              # fresh request, not an already_failed refusal. With
+              # PRECISE_SKIP the suite already passed on this head (the
+              # incremental /ci run that only adds A5), so the existing
+              # green status is kept and nothing is written here.
               precise_label = env("HAS_READY_PRECISE") == "true" and env("HAS_MAIN2MAIN") != "true"
-              if precise_label:
+              if env("PRECISE_SKIP") == "true":
+                  emit("state", "")
+                  emit("reason", "")
+                  emit("description", "")
+              elif precise_label:
+                  # A broken selection must fail the suite even when the
+                  # tier was already green - otherwise a red selection
+                  # could leave a green ci-e2e behind.
+                  if env("SELECT_RESULT") != "success":
+                      problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
                   has_tests = env("HAS_TESTS") == "true"
                   if has_tests:
                       for name in ("run-selected-tests", "run-selected-tests-upstream"):
@@ -1162,9 +1198,14 @@ jobs:
                                   " failed job(s) above and fix the failing test(s) or the"
                                   " code change that broke them."
                               )
-                      emit("state", "failure" if problems else "success")
+                  if problems:
+                      emit("state", "failure")
                       emit("reason", "; ".join(problems)[:3500])
-                      emit("description", "precise NPU E2E passed" if not problems else problems[0])
+                      emit("description", problems[0][:120])
+                  elif has_tests:
+                      emit("state", "success")
+                      emit("reason", "")
+                      emit("description", "precise NPU E2E passed")
                   else:
                       emit("state", "success")
                       emit("reason", "")

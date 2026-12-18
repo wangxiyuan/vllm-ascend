@@ -502,3 +502,6 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
             )
             output.copy_(result)
         return output
+
+
+# demo: ci-gate comment live preview (safe to revert)

@@ -898,3 +898,6 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # PA_NZ: QFA reads the packet-packed strided cache views directly
         # (built once at allocation) -- no transpose, no storage copy.
         return self._forward_mxfp8_attention(query_mxfp8, query_scale, kv_cache, attn_metadata, output)
+
+
+# demo: ci-gate comment live preview (safe to revert)

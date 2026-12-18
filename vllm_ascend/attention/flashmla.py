@@ -833,3 +833,6 @@ class FlashMLAMetadataBuilder:
         if retain_for_graph:
             self.buffers[key] = flash
         return flash
+
+
+# demo: ci-gate comment live preview (safe to revert)

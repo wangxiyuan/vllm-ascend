@@ -263,3 +263,6 @@ class AscendFlashAttentionImpl(AscendAttentionBackendImpl):
             # CANN returns a new tensor; vLLM requires its supplied output buffer.
             output[: query.shape[0]].copy_(result[..., :output_head_size])
             return output
+
+
+# demo: ci-gate comment live preview (safe to revert)

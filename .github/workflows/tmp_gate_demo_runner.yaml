@@ -1,0 +1,48 @@
+name: tmp gate demo runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "The demo PR number"
+        required: true
+        type: string
+      head_sha:
+        description: "The demo PR head SHA"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  checks: write
+  issues: write
+  pull-requests: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the gate scripts under review (PR #26968 branch)
+        uses: actions/checkout@v4
+        with:
+          ref: ci/gate-report-commit-stamp
+          path: gate-scripts
+          persist-credentials: false
+
+      - name: Check out the repo state the gate evaluates (demo branch)
+        uses: actions/checkout@v4
+        with:
+          ref: tmp/gate-e2e-demo
+          path: repo-state
+          persist-credentials: false
+
+      - name: Run the ci-gate evaluator
+        working-directory: repo-state
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 ../gate-scripts/.github/workflows/scripts/ci_gate_status.py \
+            --pr "${{ inputs.pr_number }}" \
+            --head-sha "${{ inputs.head_sha }}" \
+            --target-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

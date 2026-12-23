@@ -10,6 +10,10 @@ on:
         description: 'success or failure'
         required: true
         default: 'success'
+      suite_id:
+        description: 'Optional: pin the check run to this check suite id'
+        required: false
+        default: ''
 
 permissions:
   checks: write
@@ -32,6 +36,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ inputs.pr_number }}
           VERDICT: ${{ inputs.verdict }}
+          SUITE_ID: ${{ inputs.suite_id }}
         run: |
           export PYTHONPATH="$GITHUB_WORKSPACE/scripts/.github/workflows/scripts"
           python3 - <<'PY'
@@ -39,28 +44,40 @@ jobs:
           import os
           import urllib.request
 
-          import ci_gate_status as cgs
-
           repo = os.environ["GITHUB_REPOSITORY"]
           token = os.environ["GITHUB_TOKEN"]
           pr_number = os.environ["PR_NUMBER"]
           verdict_state = os.environ["VERDICT"]
+          suite_id = os.environ["SUITE_ID"].strip()
           run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
 
           request = urllib.request.Request(
               f"https://api.github.com/repos/{repo}/pulls/{pr_number}",
-              headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+              headers=headers,
           )
           with urllib.request.urlopen(request) as response:
               head_sha = json.load(response)["head"]["sha"]
 
-          verdict = cgs.GateVerdict(
-              state=verdict_state,
-              description=f"demo gate: {verdict_state}",
-              reasons=[],
-              required=[],
-              suite_states={},
+          payload = {
+              "name": "ci-gate",
+              "head_sha": head_sha,
+              "status": "completed",
+              "conclusion": verdict_state,
+              "details_url": run_url,
+              "external_id": "vllm-ascend-ci-gate",
+              "output": {"title": f"demo gate: {verdict_state}", "summary": "suite-pinned demo"},
+          }
+          if suite_id:
+              payload["check_suite_id"] = int(suite_id)
+
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/check-runs",
+              data=json.dumps(payload).encode(),
+              headers={**headers, "Content-Type": "application/json"},
+              method="POST",
           )
-          cgs.write_status(repo, head_sha, verdict, run_url, token)
-          print(f"wrote ci-gate {verdict_state} on {head_sha}")
+          with urllib.request.urlopen(request) as response:
+              created = json.load(response)
+          print(f"created ci-gate id={created['id']} suite={created['check_suite']['id']} conclusion={created['conclusion']}")
           PY

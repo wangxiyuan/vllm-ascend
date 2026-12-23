@@ -1,0 +1,66 @@
+name: Gate neutral demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Demo PR number'
+        required: true
+      verdict:
+        description: 'success or failure'
+        required: true
+        default: 'success'
+
+permissions:
+  checks: write
+  pull-requests: read
+  contents: read
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout gate scripts (fix branch with neutral retirement)
+        uses: actions/checkout@v4
+        with:
+          ref: fix/ci-gate-fresh-check-run
+          sparse-checkout: .github/workflows/scripts
+          path: scripts
+
+      - name: Write demo ci-gate verdict
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          VERDICT: ${{ inputs.verdict }}
+        run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE/scripts/.github/workflows/scripts"
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          import ci_gate_status as cgs
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          pr_number = os.environ["PR_NUMBER"]
+          verdict_state = os.environ["VERDICT"]
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/pulls/{pr_number}",
+              headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+          )
+          with urllib.request.urlopen(request) as response:
+              head_sha = json.load(response)["head"]["sha"]
+
+          verdict = cgs.GateVerdict(
+              state=verdict_state,
+              description=f"demo gate: {verdict_state}",
+              reasons=[],
+              required=[],
+              suite_states={},
+          )
+          cgs.write_status(repo, head_sha, verdict, run_url, token)
+          print(f"wrote ci-gate {verdict_state} on {head_sha}")
+          PY
